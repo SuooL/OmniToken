@@ -45,6 +45,7 @@ func (s *Server) handleEnrollV2(w http.ResponseWriter, r *http.Request) {
 			writeIngestV2Error(w, http.StatusConflict, "machine_enrollment_conflict")
 			return
 		}
+		s.invalidateReadViews()
 		writeJSON(w, record)
 		return
 	}
@@ -63,6 +64,7 @@ func (s *Server) handleEnrollV2(w http.ResponseWriter, r *http.Request) {
 			writeIngestV2Error(w, http.StatusConflict, "enrollment_conflict")
 			return
 		}
+		s.invalidateReadViews()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(record)
@@ -85,6 +87,7 @@ func (s *Server) handleEnrollV2(w http.ResponseWriter, r *http.Request) {
 		writeIngestV2Error(w, http.StatusInternalServerError, "store_error")
 		return
 	}
+	s.invalidateReadViews()
 	record.DisplayName = request.DisplayName
 	record.Capabilities = append([]string(nil), request.Capabilities...)
 	writeJSON(w, record)
@@ -153,25 +156,14 @@ func (s *Server) handleHeartbeatV2(w http.ResponseWriter, r *http.Request) {
 		processState.Device = heartbeat.DeviceID
 		processState.ObservedAt = receivedAt
 		heartbeat.ProcessState = &processState
-		if _, err := s.store.ApplyProcReport(processState); err != nil {
-			writeIngestV2Error(w, http.StatusInternalServerError, "store_error")
-			return
-		}
 	}
-	if err := s.store.SaveHeartbeat(heartbeat, receivedAt); err != nil {
+	notify, err := s.store.ApplyHeartbeatV2(record, heartbeat, receivedAt, heartbeatOnlineWindow.Milliseconds())
+	if err != nil {
 		writeIngestV2Error(w, http.StatusInternalServerError, "store_error")
 		return
 	}
-	if err := s.store.UpdateDeviceMetadata(record.DeviceID, record.DisplayName, heartbeat.Capabilities); err != nil {
-		writeIngestV2Error(w, http.StatusInternalServerError, "store_error")
-		return
-	}
-	if err := s.store.TouchDevice(record.DeviceID, receivedAt); err != nil {
-		writeIngestV2Error(w, http.StatusInternalServerError, "store_error")
-		return
-	}
-	if s.bcast != nil {
-		s.bcast.Notify()
+	if notify {
+		s.notifyLiveChange()
 	}
 	writeJSON(w, map[string]any{
 		"protocol_version": model.IngestProtocolV2,

@@ -731,3 +731,24 @@ func TestCodexKeysIndependentOfTrustedProvider(t *testing.T) {
 		t.Errorf("dedup_key moved with the probe: %q vs %q", with[0].DedupKey, without[0].DedupKey)
 	}
 }
+
+func TestCodexFastSkipsIrrelevantAndOversizedLinesWhileAdvancingSessionClock(t *testing.T) {
+	lines := []string{
+		sessionMeta,
+		turnCtx,
+		`{"type":"response_item","payload":{"no_timestamp":true}}`,
+		`{"timestamp":"","type":"response_item"}`,
+		`{"timestamp":"not-a-timestamp","type":"response_item"}`,
+		`{"timestamp":"2026-07-26T03:00:10.000Z","type":"response_item","payload":{"output":"ok"}}`,
+		strings.Repeat("x", (16<<20)+64), // oversized line exceeding DefaultMaxLogLineBytes
+		tokenCount("2026-07-26T03:00:12.000Z", usageJSON(100, 0), usageJSON(100, 0)),
+	}
+	raw := strings.Join(lines, "\n") + "\n"
+	res := Parse(strings.NewReader(raw), "d", 0)
+	if res.Consumed != int64(len(raw)) {
+		t.Fatalf("Consumed = %d, want %d", res.Consumed, len(raw))
+	}
+	if len(res.Events) != 1 || res.Events[0].DurationMS != 2000 {
+		t.Fatalf("events = %+v, want 1 event with DurationMS=2000 from fast-scanned response_item timestamp", res.Events)
+	}
+}

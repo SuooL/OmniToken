@@ -84,6 +84,8 @@ var bedrockRegion = regexp.MustCompile(`^(us|eu|apac|jp|au|ca|sa|global)\.`)
 var bedrockVersion = regexp.MustCompile(`-v\d+(:\d+)?$`)
 var pinnedDateSuffix = regexp.MustCompile(`-(\d{8}|\d{4}-\d{2}-\d{2})$`)
 
+const maxPricingMemoEntries = 4096
+
 // Lookup resolves a model ID to a price via the normalization chain:
 // exact → provider-prefixed → Bedrock region/version stripping → Vertex form.
 func (t *Table) Lookup(model string) (Price, bool) {
@@ -102,6 +104,9 @@ func (t *Table) Lookup(model string) (Price, bool) {
 	}
 	found, ok := t.lookupUncached(m)
 	t.mu.Lock()
+	if len(t.cache) >= maxPricingMemoEntries {
+		t.cache = make(map[string]*Price, 256)
+	}
 	if ok {
 		t.cache[m] = &found
 	} else {

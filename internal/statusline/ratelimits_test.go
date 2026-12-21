@@ -197,3 +197,85 @@ func TestSetupTargetAntigravityWrapsAndRestoresPowerline(t *testing.T) {
 		t.Fatalf("restored = %q, want %q", restored, origCmd)
 	}
 }
+
+func TestCaptureSkipsRewriteWhenWindowsUnchangedWithinHeartbeat(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{CachePath: filepath.Join(dir, "statusline-cache.json")}
+	cfg.applyDefaults()
+
+	mkClaude := func(pct float64) sessionInput {
+		var s sessionInput
+		raw := `{"rate_limits":{"five_hour":{"used_percentage":` +
+			strings.TrimRight(strings.TrimRight(jsonNumber(t, pct), "0"), ".") +
+			`,"resets_at":1774020000}}}`
+		if err := json.Unmarshal([]byte(raw), &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	t0 := time.Unix(1_774_000_000, 0)
+	captureRateLimits(cfg, mkClaude(42), t0)
+	readObs := func(path string) (int64, float64) {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f RateLimitsFile
+		if err := json.Unmarshal(raw, &f); err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range f.Windows {
+			return f.ObservedAt, w.UsedPercent
+		}
+		return f.ObservedAt, 0
+	}
+
+	claudePath := RateLimitsPath(cfg.CachePath)
+	obs0, pct0 := readObs(claudePath)
+	if obs0 != t0.UnixMilli() || pct0 != 42 {
+		t.Fatalf("initial = %d/%.1f, want %d/42", obs0, pct0, t0.UnixMilli())
+	}
+
+	// Unchanged TUI redraw 2s later must NOT rewrite rate-limits.json.
+	captureRateLimits(cfg, mkClaude(42), t0.Add(2*time.Second))
+	if obs1, _ := readObs(claudePath); obs1 != t0.UnixMilli() {
+		t.Fatalf("unchanged redraw rewrote ObservedAt to %d, want %d", obs1, t0.UnixMilli())
+	}
+
+	// Percentage change 3s later MUST rewrite immediately.
+	tChanged := t0.Add(3 * time.Second)
+	captureRateLimits(cfg, mkClaude(43), tChanged)
+	if obs2, pct2 := readObs(claudePath); obs2 != tChanged.UnixMilli() || pct2 != 43 {
+		t.Fatalf("changed capture = %d/%.1f, want %d/43", obs2, pct2, tChanged.UnixMilli())
+	}
+
+	// Unchanged reading after >5m heartbeat interval MUST refresh ObservedAt.
+	tHeartbeat := tChanged.Add(6 * time.Minute)
+	captureRateLimits(cfg, mkClaude(43), tHeartbeat)
+	if obs3, _ := readObs(claudePath); obs3 != tHeartbeat.UnixMilli() {
+		t.Fatalf("heartbeat refresh did not advance ObservedAt: got %d, want %d", obs3, tHeartbeat.UnixMilli())
+	}
+
+	// Antigravity reset_in_seconds ±2s jitter on unchanged fraction must also skip rewrite.
+	var agy sessionInput
+	if err := json.Unmarshal([]byte(`{"product":"antigravity","quota":{"gemini-argon-wtu-weekly":{"remaining_fraction":0.5,"reset_in_seconds":86400}}}`), &agy); err != nil {
+		t.Fatal(err)
+	}
+	captureRateLimits(cfg, agy, t0)
+	agyPath := AntigravityRateLimitsPath(cfg.CachePath)
+	captureRateLimits(cfg, agy, t0.Add(2*time.Second)) // reset unix shifts by +2s
+	if agyObs, _ := readObs(agyPath); agyObs != t0.UnixMilli() {
+		t.Fatalf("Antigravity reset_in_seconds jitter rewrote file: got %d, want %d", agyObs, t0.UnixMilli())
+	}
+}
+
+func jsonNumber(t *testing.T, v float64) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}

@@ -178,36 +178,49 @@ func applyProcReportTx(tx *sql.Tx, report model.ProcReport) (bool, error) {
 		return false, err
 	}
 	changed := len(known) != len(report.Sessions)
+	keptKnown := 0
 
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO live_sessions
-		(device, pid, source, started_at, observed_at) VALUES (?,?,?,?,?)`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	for _, session := range report.Sessions {
-		if !known[session.PID] {
-			changed = true
+	if len(report.Sessions) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO live_sessions
+			(device, pid, source, started_at, observed_at) VALUES (?,?,?,?,?)
+			ON CONFLICT(device, pid) DO UPDATE SET
+				source = excluded.source,
+				started_at = excluded.started_at,
+				observed_at = excluded.observed_at`)
+		if err != nil {
+			return false, err
 		}
-		if _, err := stmt.Exec(
+		defer stmt.Close()
+		for _, session := range report.Sessions {
+			if known[session.PID] {
+				keptKnown++
+			} else {
+				changed = true
+			}
+			if _, err := stmt.Exec(
+				report.Device,
+				session.PID,
+				session.Source,
+				session.StartedAt,
+				report.ObservedAt,
+			); err != nil {
+				return false, err
+			}
+		}
+	}
+	if keptKnown < len(known) {
+		if _, err := tx.Exec(
+			`DELETE FROM live_sessions WHERE device = ? AND observed_at < ?`,
 			report.Device,
-			session.PID,
-			session.Source,
-			session.StartedAt,
 			report.ObservedAt,
 		); err != nil {
 			return false, err
 		}
 	}
 	if _, err := tx.Exec(
-		`DELETE FROM live_sessions WHERE device = ? AND observed_at < ?`,
-		report.Device,
-		report.ObservedAt,
-	); err != nil {
-		return false, err
-	}
-	if _, err := tx.Exec(
-		`INSERT OR REPLACE INTO live_reports (device, observed_at) VALUES (?, ?)`,
+		`INSERT INTO live_reports (device, observed_at) VALUES (?, ?)
+		 ON CONFLICT(device) DO UPDATE SET observed_at = excluded.observed_at
+		 WHERE excluded.observed_at >= live_reports.observed_at`,
 		report.Device,
 		report.ObservedAt,
 	); err != nil {

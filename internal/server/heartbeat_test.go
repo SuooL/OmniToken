@@ -221,3 +221,79 @@ func TestHeartbeatBodyIsBoundedStrictAndIdentityBound(t *testing.T) {
 		})
 	}
 }
+
+func TestSteadyStateHeartbeatSuppressesRedundantBroadcastAndInvalidatesLiveOnChange(t *testing.T) {
+	nowMS := heartbeatReceivedAt
+	s, st := newHeartbeatTestServer(t)
+	s.now = func() time.Time { return time.UnixMilli(nowMS) }
+	s.readCache = newRespCache(s.currentTime)
+	if _, err := st.RegisterDevice(testV2DeviceA, "Agent", "device-a-token", []string{"events", "quotas", "heartbeat"}, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	notifications, unsubscribe := s.bcast.Subscribe()
+	defer unsubscribe()
+
+	// Seed both live and overview cache entries.
+	_, _ = s.cachedJSON("live", time.Minute, func() ([]byte, error) { return []byte("stale-live"), nil })
+	_, _ = s.cachedJSON("overview:30", time.Minute, func() ([]byte, error) { return []byte("cached-overview"), nil })
+
+	// 1. Initial heartbeat brings device online with PID 42 -> must notify & invalidate "live" only.
+	hb := validHeartbeat()
+	rec := httptest.NewRecorder()
+	s.handleHeartbeatV2(rec, jsonRequest(t, http.MethodPost, "/api/v2/heartbeat", hb, "device-a-token"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first heartbeat status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	select {
+	case <-notifications:
+	default:
+		t.Fatal("initial online transition did not notify SSE subscribers")
+	}
+	liveBody, _ := s.cachedJSON("live", time.Minute, func() ([]byte, error) { return []byte("fresh-live-1"), nil })
+	if string(liveBody) != "fresh-live-1" {
+		t.Fatalf("live cache was not invalidated on mutation: got %q", liveBody)
+	}
+	ovBody, _ := s.cachedJSON("overview:30", time.Minute, func() ([]byte, error) { return []byte("recomputed-overview"), nil })
+	if string(ovBody) != "cached-overview" {
+		t.Fatalf("live notification unnecessarily evicted overview cache: got %q", ovBody)
+	}
+
+	// 2. Steady-state heartbeat 30s later with identical procs/telemetry -> updates last_seen_at without SSE spam.
+	nowMS += 30_000
+	hb.Sequence++
+	hb.SentAt += 30_000
+	rec = httptest.NewRecorder()
+	s.handleHeartbeatV2(rec, jsonRequest(t, http.MethodPost, "/api/v2/heartbeat", hb, "device-a-token"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("steady heartbeat status=%d", rec.Code)
+	}
+	record, err := st.DeviceByID(testV2DeviceA)
+	if err != nil || record.LastSeenAt != nowMS {
+		t.Fatalf("steady heartbeat did not advance last_seen_at: %+v err=%v", record, err)
+	}
+	select {
+	case <-notifications:
+		t.Fatal("steady-state unchanged heartbeat broadcast a redundant SSE wakeup")
+	default:
+	}
+
+	// 3. Process exit on next heartbeat -> must notify SSE and invalidate "live".
+	nowMS += 30_000
+	hb.Sequence++
+	hb.ProcessState.Sessions = nil
+	rec = httptest.NewRecorder()
+	s.handleHeartbeatV2(rec, jsonRequest(t, http.MethodPost, "/api/v2/heartbeat", hb, "device-a-token"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proc-exit heartbeat status=%d", rec.Code)
+	}
+	select {
+	case <-notifications:
+	default:
+		t.Fatal("process exit heartbeat did not notify SSE subscribers")
+	}
+	liveBody, _ = s.cachedJSON("live", time.Minute, func() ([]byte, error) { return []byte("fresh-live-2"), nil })
+	if string(liveBody) != "fresh-live-2" {
+		t.Fatalf("live cache was not invalidated when process exited: got %q", liveBody)
+	}
+}

@@ -81,6 +81,15 @@ func insertQuotasTx(tx *sql.Tx, qs []model.QuotaSnapshot) (int, []model.QuotaSna
 		return 0, nil, err
 	}
 	defer checkLatestStmt.Close()
+	prevSnapStmt, err := tx.Prepare(`SELECT used_percent, resets_at, plan_type
+		FROM quota_snapshots
+		WHERE device = ? AND source = ? AND limit_id = ? AND scope = ? AND window_minutes = ?
+		  AND observed_at <= ?
+		ORDER BY observed_at DESC LIMIT 1`)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer prevSnapStmt.Close()
 	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO quota_snapshots
 		(device, source, limit_id, scope, window_minutes, used_percent, resets_at, observed_at, plan_type)
 		VALUES (?,?,?,?,?,?,?,?,?)`)
@@ -105,30 +114,122 @@ func insertQuotasTx(tx *sql.Tx, qs []model.QuotaSnapshot) (int, []model.QuotaSna
 	}
 	defer latestStmt.Close()
 
+	type latestScopeKey struct {
+		device, source, scope string
+		windowMinutes         int
+	}
+	type latestScopeState struct {
+		exists bool
+		dirty  bool
+		snap   model.QuotaSnapshot
+	}
+	type seriesKey struct {
+		device, source, limitID, scope string
+		windowMinutes                  int
+	}
+	type snapState struct {
+		usedPercent float64
+		windowHour  int64
+		planType    string
+		observedAt  int64
+	}
+
+	latestCache := make(map[latestScopeKey]*latestScopeState, 4)
+	var latestOrder []latestScopeKey
+	lastBySeries := make(map[seriesKey]snapState, 4)
+
+	loadLatest := func(lk latestScopeKey) (*latestScopeState, error) {
+		if st, ok := latestCache[lk]; ok {
+			return st, nil
+		}
+		st := &latestScopeState{}
+		err := checkLatestStmt.QueryRow(lk.device, lk.source, lk.scope, lk.windowMinutes).
+			Scan(&st.snap.LimitID, &st.snap.UsedPercent, &st.snap.ResetsAt, &st.snap.ObservedAt, &st.snap.PlanType)
+		if err == nil {
+			st.exists = true
+			st.snap.Device = lk.device
+			st.snap.Source = lk.source
+			st.snap.Scope = lk.scope
+			st.snap.WindowMinutes = lk.windowMinutes
+		} else if err != sql.ErrNoRows {
+			return nil, err
+		}
+		latestCache[lk] = st
+		latestOrder = append(latestOrder, lk)
+		return st, nil
+	}
+
+	maybeAdvanceLatest := func(st *latestScopeState, q model.QuotaSnapshot) {
+		if !st.exists ||
+			q.ResetsAt/3_600_000 > st.snap.ResetsAt/3_600_000 ||
+			(q.ResetsAt/3_600_000 == st.snap.ResetsAt/3_600_000 && q.ObservedAt > st.snap.ObservedAt) {
+			st.exists = true
+			st.dirty = true
+			st.snap = q
+		}
+	}
+
 	n := 0
 	var fresh []model.QuotaSnapshot
 	for _, q := range qs {
-		// If this observation is an unchanged consecutive repeat of the live
-		// state in quota_latest, advance quota_latest.observed_at for UI
-		// freshness without bloating the permanent quota_snapshots history.
-		var prevLimit, prevPlan string
-		var prevPct float64
-		var prevResets, prevObserved int64
-		prevErr := checkLatestStmt.QueryRow(q.Device, q.Source, q.Scope, q.WindowMinutes).
-			Scan(&prevLimit, &prevPct, &prevResets, &prevObserved, &prevPlan)
-		if prevErr == nil &&
-			q.ObservedAt > prevObserved &&
-			q.LimitID == prevLimit &&
-			q.UsedPercent == prevPct &&
-			q.ResetsAt/3600000 == prevResets/3600000 &&
-			q.PlanType == prevPlan {
-			if _, err := latestStmt.Exec(q.Device, q.Source, q.Scope, q.WindowMinutes,
-				q.LimitID, q.UsedPercent, q.ResetsAt, q.ObservedAt, q.PlanType); err != nil {
-				return 0, nil, err
+		lk := latestScopeKey{
+			device:        q.Device,
+			source:        q.Source,
+			scope:         q.Scope,
+			windowMinutes: q.WindowMinutes,
+		}
+		latest, err := loadLatest(lk)
+		if err != nil {
+			return 0, nil, err
+		}
+
+		sk := seriesKey{
+			device:        q.Device,
+			source:        q.Source,
+			limitID:       q.LimitID,
+			scope:         q.Scope,
+			windowMinutes: q.WindowMinutes,
+		}
+		curWin := q.ResetsAt / 3_600_000
+
+		// When quota_latest is already seeded (either before this tx or earlier
+		// in this batch), skip consecutive unchanged duplicate snapshots across
+		// live polls, FullReparse historical replays, and concurrent older-window
+		// sessions while still coalescing quota_latest freshness updates.
+		if latest.exists {
+			if prev, ok := lastBySeries[sk]; ok &&
+				q.ObservedAt >= prev.observedAt &&
+				q.UsedPercent == prev.usedPercent &&
+				curWin == prev.windowHour &&
+				q.PlanType == prev.planType {
+				lastBySeries[sk] = snapState{q.UsedPercent, curWin, q.PlanType, q.ObservedAt}
+				maybeAdvanceLatest(latest, q)
+				continue
 			}
-			continue
-		} else if prevErr != nil && prevErr != sql.ErrNoRows {
-			return 0, nil, prevErr
+			if q.ObservedAt >= latest.snap.ObservedAt &&
+				q.LimitID == latest.snap.LimitID &&
+				q.UsedPercent == latest.snap.UsedPercent &&
+				curWin == latest.snap.ResetsAt/3_600_000 &&
+				q.PlanType == latest.snap.PlanType {
+				lastBySeries[sk] = snapState{q.UsedPercent, curWin, q.PlanType, q.ObservedAt}
+				maybeAdvanceLatest(latest, q)
+				continue
+			}
+			var prevPct float64
+			var prevResets int64
+			var prevPlan string
+			pErr := prevSnapStmt.QueryRow(q.Device, q.Source, q.LimitID, q.Scope, q.WindowMinutes, q.ObservedAt).
+				Scan(&prevPct, &prevResets, &prevPlan)
+			if pErr == nil &&
+				prevPct == q.UsedPercent &&
+				prevResets/3_600_000 == curWin &&
+				prevPlan == q.PlanType {
+				lastBySeries[sk] = snapState{q.UsedPercent, curWin, q.PlanType, q.ObservedAt}
+				maybeAdvanceLatest(latest, q)
+				continue
+			} else if pErr != nil && pErr != sql.ErrNoRows {
+				return 0, nil, pErr
+			}
 		}
 
 		res, err := stmt.Exec(q.Device, q.Source, q.LimitID, q.Scope, q.WindowMinutes,
@@ -136,13 +237,25 @@ func insertQuotasTx(tx *sql.Tx, qs []model.QuotaSnapshot) (int, []model.QuotaSna
 		if err != nil {
 			return 0, nil, err
 		}
+		lastBySeries[sk] = snapState{q.UsedPercent, curWin, q.PlanType, q.ObservedAt}
 		if c, _ := res.RowsAffected(); c > 0 {
 			n++
 			fresh = append(fresh, q)
-			if _, err := latestStmt.Exec(q.Device, q.Source, q.Scope, q.WindowMinutes,
-				q.LimitID, q.UsedPercent, q.ResetsAt, q.ObservedAt, q.PlanType); err != nil {
-				return 0, nil, err
-			}
+			maybeAdvanceLatest(latest, q)
+		} else if latest.exists {
+			maybeAdvanceLatest(latest, q)
+		}
+	}
+
+	for _, lk := range latestOrder {
+		st := latestCache[lk]
+		if !st.dirty {
+			continue
+		}
+		q := st.snap
+		if _, err := latestStmt.Exec(q.Device, q.Source, q.Scope, q.WindowMinutes,
+			q.LimitID, q.UsedPercent, q.ResetsAt, q.ObservedAt, q.PlanType); err != nil {
+			return 0, nil, err
 		}
 	}
 	return n, fresh, nil
@@ -169,7 +282,38 @@ func refreshQuotaLatestForDeviceTx(tx *sql.Tx, device string) error {
 }
 
 func (s *Store) observeCapacityBatch(fresh []model.QuotaSnapshot, now int64) {
+	if len(fresh) == 0 {
+		return
+	}
+	type capKey struct {
+		source, scope string
+		windowMinutes int
+		windowID      int64
+	}
+	peaks := make(map[capKey]model.QuotaSnapshot, len(fresh))
+	var order []capKey
 	for _, q := range fresh {
+		if q.ResetsAt <= 0 || q.UsedPercent <= 0 || q.WindowMinutes <= 0 {
+			continue
+		}
+		k := capKey{
+			source:        q.Source,
+			scope:         q.Scope,
+			windowMinutes: q.WindowMinutes,
+			windowID:      windowIDHours(q.ResetsAt),
+		}
+		prev, seen := peaks[k]
+		if !seen {
+			order = append(order, k)
+			peaks[k] = q
+			continue
+		}
+		if q.UsedPercent > prev.UsedPercent || (q.UsedPercent == prev.UsedPercent && q.ObservedAt < prev.ObservedAt) {
+			peaks[k] = q
+		}
+	}
+	for _, k := range order {
+		q := peaks[k]
 		if err := s.ObserveCapacityFromQuota(q, now); err != nil {
 			log.Printf("quota[capacity]: observe %s/%s/%dm: %v", q.Source, q.Scope, q.WindowMinutes, err)
 		}

@@ -188,3 +188,19 @@ func TestLookupFallsBackAcrossReasoningEffortSuffixes(t *testing.T) {
 		t.Fatalf("gemini-4-neon-xhigh = %+v ok=%v, want explicit override 8e-6", p, ok)
 	}
 }
+
+func TestLookupCacheRemainsBoundedUnderHighCardinalityMisses(t *testing.T) {
+	tb, err := Load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6000; i++ {
+		tb.Lookup("unknown-dynamic-model-" + string(rune('a'+(i%26))) + "-" + time.Unix(int64(i), 0).UTC().Format(time.RFC3339Nano))
+	}
+	tb.mu.RLock()
+	n := len(tb.cache)
+	tb.mu.RUnlock()
+	if n > 4096 {
+		t.Fatalf("pricing memo cache grew unbounded: len=%d, want <= 4096", n)
+	}
+}

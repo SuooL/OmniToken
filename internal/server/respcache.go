@@ -1,20 +1,18 @@
 package server
 
 import (
+	"errors"
+	"strings"
 	"sync"
 	"time"
 )
 
+const maxRespCacheEntries = 64
+
+var errRespCacheAborted = errors.New("response cache computation aborted")
+
 // respCache memoizes the JSON of an expensive read endpoint for a short TTL and
 // collapses concurrent misses into a single computation (ADR-0028).
-//
-// The dashboard polls the two heaviest endpoints — overview and live — from
-// several places at once (the page on an interval, the menubar bar, extra
-// tabs). Each request re-ran overview's ~18 store queries and rebuilt the live
-// payload; measured on the hub, four concurrent overviews took 9× a single one
-// as they fought the CPU. A monitoring view tolerates a few seconds of
-// staleness, so serving one recent computation to everyone removes the pile-up
-// without changing what the numbers mean.
 type respCache struct {
 	mu  sync.Mutex
 	m   map[string]*cacheEntry
@@ -34,10 +32,6 @@ func newRespCache(now func() time.Time) *respCache {
 	return &respCache{m: make(map[string]*cacheEntry), now: now}
 }
 
-// cachedJSON serves compute through the response cache, or runs it directly when
-// no cache is configured. Only New sets up the cache; the many tests that build
-// a Server literal have no cache and get uncached, always-fresh computation —
-// which is what those assertions expect.
 func (s *Server) cachedJSON(key string, ttl time.Duration, compute func() ([]byte, error)) ([]byte, error) {
 	if s.readCache == nil {
 		return compute()
@@ -45,20 +39,37 @@ func (s *Server) cachedJSON(key string, ttl time.Duration, compute func() ([]byt
 	return s.readCache.bytes(key, ttl, compute)
 }
 
-// bytes returns the cached response for key when it is younger than ttl. On a
-// miss or expiry exactly one caller runs compute while the rest wait and share
-// its result. Failures are never cached — a transient error must not stick for
-// the whole ttl — so the next request after one retries.
+func (c *respCache) evictLocked(now time.Time) {
+	if len(c.m) < maxRespCacheEntries {
+		return
+	}
+	for k, entry := range c.m {
+		if entry.ready == nil && !now.Before(entry.expires) {
+			delete(c.m, k)
+		}
+	}
+	for len(c.m) >= maxRespCacheEntries {
+		oldestKey := ""
+		var oldestExp time.Time
+		for k, entry := range c.m {
+			if entry.ready != nil {
+				continue
+			}
+			if oldestKey == "" || entry.expires.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = entry.expires
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(c.m, oldestKey)
+	}
+}
+
 func (c *respCache) bytes(key string, ttl time.Duration, compute func() ([]byte, error)) ([]byte, error) {
 	c.mu.Lock()
 	now := c.now()
-	if len(c.m) > 64 {
-		for k, entry := range c.m {
-			if entry.ready == nil && !now.Before(entry.expires) {
-				delete(c.m, k)
-			}
-		}
-	}
 	if e := c.m[key]; e != nil {
 		if e.ready != nil {
 			ch := e.ready
@@ -72,11 +83,31 @@ func (c *respCache) bytes(key string, ttl time.Duration, compute func() ([]byte,
 			return body, nil
 		}
 	}
+	c.evictLocked(now)
 	e := &cacheEntry{ready: make(chan struct{})}
 	c.m[key] = e
 	c.mu.Unlock()
 
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		c.mu.Lock()
+		e.err = errRespCacheAborted
+		if c.m[key] == e {
+			delete(c.m, key)
+		}
+		ch := e.ready
+		e.ready = nil
+		c.mu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+	}()
+
 	body, err := compute()
+	completed = true
 
 	c.mu.Lock()
 	e.body, e.err = body, err
@@ -90,13 +121,25 @@ func (c *respCache) bytes(key string, ttl time.Duration, compute func() ([]byte,
 	ch := e.ready
 	e.ready = nil
 	c.mu.Unlock()
-	close(ch) // wakes any waiters, which then read body/err
+	close(ch)
 
 	return body, err
 }
 
-// clear detaches in-flight entries too: a request begun before the update may
-// finish, but later requests must compute from the new price table.
+// invalidateLive drops short-lived live/telemetry entries so debounced SSE
+// pushes and immediate /api/v1/live reads observe freshly ingested state while
+// preserving longer-TTL overview caches (ADR-0028 / ADR-0031).
+func (c *respCache) invalidateLive() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.m, "live")
+	for k := range c.m {
+		if strings.HasPrefix(k, "telemetry:") {
+			delete(c.m, k)
+		}
+	}
+}
+
 func (c *respCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

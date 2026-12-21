@@ -70,18 +70,34 @@ func (s *Server) releaseClient() *http.Client {
 	return &http.Client{Timeout: releaseProxyFetchTimeout}
 }
 
-func (s *Server) releaseFetchLock(key string) *sync.Mutex {
+type releaseRefLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (s *Server) acquireReleaseFetchLock(key string) func() {
 	s.releaseProxyMu.Lock()
-	defer s.releaseProxyMu.Unlock()
 	if s.releaseFetchLocks == nil {
-		s.releaseFetchLocks = make(map[string]*sync.Mutex)
+		s.releaseFetchLocks = make(map[string]*releaseRefLock)
 	}
-	mu, ok := s.releaseFetchLocks[key]
+	rl, ok := s.releaseFetchLocks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.releaseFetchLocks[key] = mu
+		rl = &releaseRefLock{}
+		s.releaseFetchLocks[key] = rl
 	}
-	return mu
+	rl.refs++
+	s.releaseProxyMu.Unlock()
+
+	rl.mu.Lock()
+	return func() {
+		rl.mu.Unlock()
+		s.releaseProxyMu.Lock()
+		rl.refs--
+		if rl.refs == 0 && s.releaseFetchLocks[key] == rl {
+			delete(s.releaseFetchLocks, key)
+		}
+		s.releaseProxyMu.Unlock()
+	}
 }
 
 // handleReleaseAssetV2 serves authenticated, SHA-256-verified, disk-cached
@@ -198,9 +214,8 @@ func (s *Server) ensureReleaseAsset(ctx context.Context, version, asset string) 
 		}
 	}
 
-	mu := s.releaseFetchLock(version + "/" + asset)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.acquireReleaseFetchLock(version + "/" + asset)
+	defer unlock()
 
 	if regularFileExists(cachePath) {
 		return cachePath, 0, nil

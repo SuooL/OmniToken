@@ -1,9 +1,14 @@
 package collect
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/suool/omnitoken/internal/model"
 )
 
 // A rescan has to survive the process that ordered it: the reset is written to
@@ -124,5 +129,69 @@ func TestLoadStateDiscardsInvalidInFlightBoundary(t *testing.T) {
 	}
 	if got := st.Offset("/logs/a.jsonl"); got != 64 {
 		t.Fatalf("valid committed offset = %d, want 64", got)
+	}
+}
+
+func TestScanSourcesCoalescesStateWritesToSingleCompactSave(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	for _, name := range []string{"a.jsonl", "b.jsonl", "c.jsonl"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec := SourceSpec{
+		Dirs: []string{dir},
+		ParsePath: func(path string, r io.Reader, device string, _ int64) model.ParseResult {
+			data, _ := io.ReadAll(r)
+			base := filepath.Base(path)
+			return model.ParseResult{
+				Events: []model.Event{{
+					EventID: "ev-" + base,
+					CWD:     "/work/" + base,
+				}},
+				Quotas: []model.QuotaSnapshot{{
+					Device:        device,
+					Source:        "codex",
+					LimitID:       "codex",
+					Scope:         "primary",
+					WindowMinutes: 300,
+					UsedPercent:   25,
+					ObservedAt:    12345,
+				}},
+				Consumed: int64(len(data)),
+			}
+		},
+	}
+
+	st, err := LoadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveRepo := func(cwd string) string { return "github.com/org/" + filepath.Base(cwd) }
+	nopSink := func([]model.Event) error { return nil }
+	nopQuotaSink := func([]model.QuotaSnapshot) error { return nil }
+
+	if _, err := ScanSources([]SourceSpec{spec}, "mac", st, resolveRepo, nopSink, nopQuotaSink, time.Time{}); err != nil {
+		t.Fatalf("ScanSources: %v", err)
+	}
+	if got := st.writeCount(); got != 1 {
+		t.Fatalf("state disk writes across 3 grown files = %d, want 1 coalesced write", got)
+	}
+
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("\n")) {
+		t.Fatalf("state.json is pretty-printed instead of compact JSON:\n%s", raw)
+	}
+
+	// Subsequent 10s scan with no file growth must perform 0 disk writes.
+	if _, err := ScanSources([]SourceSpec{spec}, "mac", st, resolveRepo, nopSink, nopQuotaSink, time.Time{}); err != nil {
+		t.Fatalf("idle ScanSources: %v", err)
+	}
+	if got := st.writeCount(); got != 1 {
+		t.Fatalf("idle scan wrote state.json (writes=%d, want still 1)", got)
 	}
 }
