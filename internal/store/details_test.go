@@ -94,7 +94,7 @@ func seedDetailStore(t *testing.T) (*Store, []model.Event, time.Time, time.Time)
 			Device: dev, Source: src, Provider: prov, Model: mdl, Repo: repo, SessionID: sess,
 			AccountLabel: "acct", InputTokens: 10, OutputTokens: 20,
 			CacheReadTokens: 30, CacheCreationTokens: 40, Cache1hTokens: 5, Cache5mTokens: 6,
-			DurationMS: 7, TTFTMS: 8, CWD: "/w/" + id, GitBranch: "main", AppVersion: "1.0",
+			DurationMS: 7, GenMS: 1234, TTFTMS: 8, CWD: "/w/" + id, GitBranch: "main", AppVersion: "1.0",
 		}
 	}
 	events := []model.Event{

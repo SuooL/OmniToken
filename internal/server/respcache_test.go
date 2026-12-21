@@ -109,3 +109,38 @@ func TestResponseCacheClearDoesNotLetOldFailureEvictNewPrices(t *testing.T) {
 		t.Fatalf("cached response: %s %v", got, err)
 	}
 }
+
+func TestRespCacheRecoversFromPanicWithoutDeadlockingSubsequentCallers(t *testing.T) {
+	c := newRespCache(time.Now)
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic to propagate")
+			}
+		}()
+		_, _ = c.bytes("k", time.Hour, func() ([]byte, error) {
+			panic("boom")
+		})
+	}()
+
+	done := make(chan string, 1)
+	go func() {
+		b, err := c.bytes("k", time.Hour, func() ([]byte, error) {
+			return []byte("recovered"), nil
+		})
+		if err != nil {
+			done <- "err:" + err.Error()
+			return
+		}
+		done <- string(b)
+	}()
+
+	select {
+	case got := <-done:
+		if got != "recovered" {
+			t.Fatalf("got %q, want recovered", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subsequent caller deadlocked after panicking compute()")
+	}
+}

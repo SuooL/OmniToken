@@ -44,7 +44,7 @@ type Server struct {
 	hostname func() (string, error)
 
 	releaseProxyMu    sync.Mutex
-	releaseFetchLocks map[string]*sync.Mutex
+	releaseFetchLocks map[string]*releaseRefLock
 	releaseHTTPClient *http.Client
 }
 
@@ -55,10 +55,12 @@ func New(cfg *Config) (*Server, error) {
 	}
 	state, err := collect.LoadState(cfg.StatePath)
 	if err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	prices, err := pricing.Load(cfg.PricingOverrides)
 	if err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	srv := &Server{cfg: cfg, store: st, state: state, prices: prices, bcast: newBroadcaster()}
@@ -67,6 +69,7 @@ func New(cfg *Config) (*Server, error) {
 	// Apply pricing overrides saved through the settings page (they win over
 	// config file entries) before serving anything.
 	if err := srv.ReloadPricing(); err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	if cfg.SiteAuthOrigin != "" {
@@ -109,9 +112,9 @@ func (s *Server) startProxy() {
 			Device:    s.cfg.DeviceName,
 			Upstreams: s.cfg.ProxyUpstreams,
 		}, func(events []model.Event) error {
-			inserted, err := s.store.InsertEvents(events, time.Now().UnixMilli())
+			inserted, err := s.store.InsertEvents(events, s.currentTime().UnixMilli())
 			if err == nil && inserted > 0 {
-				s.bcast.Notify()
+				s.notifyLiveChange()
 			}
 			return err
 		})
@@ -477,7 +480,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	inserted, err := s.store.InsertEvents(req.Events, time.Now().UnixMilli())
+	inserted, err := s.store.InsertEvents(req.Events, s.currentTime().UnixMilli())
 	if err != nil {
 		http.Error(w, "store: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -497,7 +500,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if inserted > 0 || quotas > 0 || procsChanged {
-		s.bcast.Notify()
+		s.notifyLiveChange()
 	}
 	writeJSON(w, map[string]int{"received": len(req.Events), "inserted": inserted, "quotas": quotas})
 }
@@ -680,6 +683,15 @@ func (s *Server) handleBreakdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"by": dim, "rows": named})
+}
+
+func (s *Server) notifyLiveChange() {
+	if s.readCache != nil {
+		s.readCache.invalidateLive()
+	}
+	if s.bcast != nil {
+		s.bcast.Notify()
+	}
 }
 
 func (s *Server) invalidateReadViews() {

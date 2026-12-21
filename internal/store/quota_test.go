@@ -334,3 +334,72 @@ func TestLatestQuotasIgnoresMultiSecondJitterAcrossAMinuteBoundary(t *testing.T)
 			latest[0].UsedPercent)
 	}
 }
+
+func TestInsertQuotasSkipsHistoricalFullReparseAndConcurrentWindowDuplicates(t *testing.T) {
+	s, err := Open(t.TempDir() + "/q.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	base := int64(1_785_000_000_000)
+	resetOpen := base + 4*3_600_000
+	resetOld := base - 2*3_600_000
+	mk := func(pct float64, resets, obs int64) model.QuotaSnapshot {
+		return model.QuotaSnapshot{
+			Device: "mac", Source: "codex", LimitID: "codex",
+			Scope: "primary", WindowMinutes: 300,
+			UsedPercent: pct, ResetsAt: resets, ObservedAt: obs,
+		}
+	}
+
+	// Pass 1: two unchanged readings at 10%. Only the transition at t0 should enter quota_snapshots.
+	n, err := s.InsertQuotas([]model.QuotaSnapshot{
+		mk(10, resetOpen, base),
+		mk(10, resetOpen, base+10_000),
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("pass 1: n=%d err=%v, want 1", n, err)
+	}
+
+	// Pass 2 (FullReparse replay + growth to 11%): t0 and t1 (10%) must NOT re-insert!
+	n, err = s.InsertQuotas([]model.QuotaSnapshot{
+		mk(10, resetOpen, base),
+		mk(10, resetOpen, base+10_000),
+		mk(11, resetOpen, base+20_000),
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("pass 2: n=%d err=%v, want only 1 new transition (11%%)", n, err)
+	}
+
+	// Pass 3: even after maintenance deduplication runs, replaying the full history inserts 0 rows.
+	if _, err := s.DeduplicateQuotaSnapshots(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = s.InsertQuotas([]model.QuotaSnapshot{
+		mk(10, resetOpen, base),
+		mk(10, resetOpen, base+10_000),
+		mk(11, resetOpen, base+20_000),
+		mk(11, resetOpen, base+30_000),
+	})
+	if err != nil || n != 0 {
+		t.Fatalf("pass 3 replay: n=%d err=%v, want 0 re-inserted duplicates", n, err)
+	}
+
+	// Concurrent older-window session reporting its stale resetOld repeatedly:
+	// first observation records the distinct historical state; repeated identical polls must be skipped.
+	if n, err = s.InsertQuotas([]model.QuotaSnapshot{mk(80, resetOld, base+40_000)}); err != nil || n != 1 {
+		t.Fatalf("first older-window snapshot: n=%d err=%v, want 1", n, err)
+	}
+	if n, err = s.InsertQuotas([]model.QuotaSnapshot{mk(80, resetOld, base+50_000)}); err != nil || n != 0 {
+		t.Fatalf("repeat older-window snapshot: n=%d err=%v, want 0", n, err)
+	}
+
+	var count int
+	if err := s.rdb.QueryRow(`SELECT COUNT(*) FROM quota_snapshots`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 3 { // 10%@base, 11%@base+20s, 80%@resetOld
+		t.Fatalf("quota_snapshots rows = %d, want 3 distinct states", count)
+	}
+}

@@ -340,3 +340,16 @@ func TestDedupKeyUniquenessIsEnforcedBySchema(t *testing.T) {
 		t.Fatalf("empty keys must stay exempt from the constraint: %v", err)
 	}
 }
+
+func TestIntraBatchCopyReplacedByOriginalReportsSingleNetInsert(t *testing.T) {
+	s := open(t)
+	const tOrig, tCopy = int64(1785034850000), int64(1785900000000)
+	// Single batch where the forked copy appears before the original.
+	n, err := s.InsertEvents([]model.Event{copied(tCopy), live(tOrig)}, tCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("InsertEvents([copy, orig]) reported inserted = %d, want 1 net row", n)
+	}
+}

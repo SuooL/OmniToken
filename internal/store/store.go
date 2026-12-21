@@ -52,7 +52,6 @@ CREATE INDEX IF NOT EXISTS idx_events_repo_ts ON events(repo, ts);
 CREATE INDEX IF NOT EXISTS idx_events_source_ts ON events(source, ts);
 CREATE INDEX IF NOT EXISTS idx_events_provider_ts ON events(provider, ts);
 CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, ts);
-CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
 `
 
 // Store keeps writes and reads on separate connection pools (ADR-0027). The
@@ -70,12 +69,20 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(true)")
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(true)&_pragma=journal_size_limit(16777216)&_pragma=temp_store(MEMORY)")
 	if err != nil {
 		return nil, err
 	}
 	// modernc/sqlite serializes writes; a single conn avoids lock contention.
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	var pageCount int
+	if err := db.QueryRow(`PRAGMA page_count`).Scan(&pageCount); err == nil && pageCount <= 1 {
+		var tables int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master`).Scan(&tables); err == nil && tables == 0 {
+			_, _ = db.Exec(`PRAGMA auto_vacuum = INCREMENTAL`)
+		}
+	}
 	if _, err := db.Exec(schema + quotaSchema + capacitySchema + settingsSchema + procSchema + deviceRegistrySchema + machineIdentitySchema + ingestReceiptSchema); err != nil {
 		db.Close()
 		return nil, err
@@ -120,7 +127,7 @@ func Open(path string) (*Store, error) {
 	// so these connections attach to a ready database. query_only is a safety
 	// belt: a stray write here errors instead of silently becoming a second
 	// writer that fights the ingest one (ADR-0027).
-	rdb, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=query_only(true)")
+	rdb, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=query_only(true)&_pragma=temp_store(MEMORY)")
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -253,13 +260,19 @@ func migrateIngestReceiptsIndexes(db *sql.DB) error {
 	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_ingest_receipts_device`); err != nil {
 		return err
 	}
+	// idx_events_session(session_id) is a strict left-prefix duplicate of
+	// idx_events_session_ts(session_id, ts); dropping it saves a B-tree write
+	// per inserted event without affecting any query plan.
+	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_events_session`); err != nil {
+		return err
+	}
 	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_ingest_receipts_server_time ON ingest_receipts(server_time)`)
 	return err
 }
 
 const (
 	ingestReceiptRetention = 14 * 24 * time.Hour
-	pruneBatchSize         = 50_000
+	pruneBatchSize         = 5_000
 )
 
 // PruneOperationalTables keeps usage and quota history permanent forever while
@@ -273,6 +286,13 @@ func (s *Store) PruneOperationalTables(now time.Time) (quotasDeduplicated, recei
 		return quotasDeduplicated, receiptsDeleted, err
 	}
 	receiptCutoff := now.Add(-ingestReceiptRetention).UnixMilli()
+	var hasExpired int
+	if err := s.rdb.QueryRow(`SELECT EXISTS(SELECT 1 FROM ingest_receipts WHERE server_time < ? LIMIT 1)`, receiptCutoff).Scan(&hasExpired); err != nil {
+		return quotasDeduplicated, receiptsDeleted, err
+	}
+	if hasExpired == 0 {
+		return quotasDeduplicated, 0, nil
+	}
 	for {
 		res, execErr := s.db.Exec(
 			`DELETE FROM ingest_receipts WHERE rowid IN (
@@ -290,41 +310,49 @@ func (s *Store) PruneOperationalTables(now time.Time) (quotasDeduplicated, recei
 	return quotasDeduplicated, receiptsDeleted, nil
 }
 
+const redundantQuotaRowIDsSQL = `
+	SELECT rowid FROM (
+		SELECT rowid,
+		       used_percent,
+		       resets_at / 3600000 AS win,
+		       plan_type,
+		       LAG(used_percent) OVER (
+		           PARTITION BY device, source, limit_id, scope, window_minutes
+		           ORDER BY observed_at ASC
+		       ) AS prev_pct,
+		       LAG(resets_at / 3600000) OVER (
+		           PARTITION BY device, source, limit_id, scope, window_minutes
+		           ORDER BY observed_at ASC
+		       ) AS prev_win,
+		       LAG(plan_type) OVER (
+		           PARTITION BY device, source, limit_id, scope, window_minutes
+		           ORDER BY observed_at ASC
+		       ) AS prev_plan
+		FROM quota_snapshots
+	)
+	WHERE prev_pct IS NOT NULL
+	  AND used_percent = prev_pct
+	  AND win = prev_win
+	  AND plan_type = prev_plan`
+
 // DeduplicateQuotaSnapshots removes only consecutive unchanged duplicate rows
 // from quota_snapshots (same device, source, limit_id, scope, window_minutes,
 // used_percent, hour-bucketed resets_at, and plan_type as the immediately
 // preceding observation), preserving the first observation of every state
 // transition permanently regardless of age.
 func (s *Store) DeduplicateQuotaSnapshots() (int64, error) {
+	// Probe on the read pool first so steady-state maintenance (0 duplicates)
+	// never acquires the writer lock on s.db.
+	var hasDup int
+	if err := s.rdb.QueryRow(`SELECT EXISTS(` + redundantQuotaRowIDsSQL + ` LIMIT 1)`).Scan(&hasDup); err != nil {
+		return 0, err
+	}
+	if hasDup == 0 {
+		return 0, nil
+	}
 	var total int64
 	for {
-		res, err := s.db.Exec(`
-			DELETE FROM quota_snapshots WHERE rowid IN (
-				SELECT rowid FROM (
-					SELECT rowid,
-					       used_percent,
-					       resets_at / 3600000 AS win,
-					       plan_type,
-					       LAG(used_percent) OVER (
-					           PARTITION BY device, source, limit_id, scope, window_minutes
-					           ORDER BY observed_at ASC
-					       ) AS prev_pct,
-					       LAG(resets_at / 3600000) OVER (
-					           PARTITION BY device, source, limit_id, scope, window_minutes
-					           ORDER BY observed_at ASC
-					       ) AS prev_win,
-					       LAG(plan_type) OVER (
-					           PARTITION BY device, source, limit_id, scope, window_minutes
-					           ORDER BY observed_at ASC
-					       ) AS prev_plan
-					FROM quota_snapshots
-				)
-				WHERE prev_pct IS NOT NULL
-				  AND used_percent = prev_pct
-				  AND win = prev_win
-				  AND plan_type = prev_plan
-				LIMIT ?
-			)`, pruneBatchSize)
+		res, err := s.db.Exec(`DELETE FROM quota_snapshots WHERE rowid IN (`+redundantQuotaRowIDsSQL+` LIMIT ?)`, pruneBatchSize)
 		if err != nil {
 			return total, err
 		}
@@ -585,26 +613,83 @@ func loadPriorEventState(tx *sql.Tx, events []model.Event) (map[string]priorEven
 // full table scan — run once per event when a rescan backfills keys.
 const keyOwnerSQL = `SELECT event_id, ts FROM events WHERE dedup_key = ? AND dedup_key != ''`
 
+type lazyTxStmt struct {
+	tx   *sql.Tx
+	sql  string
+	stmt *sql.Stmt
+}
+
+func (l *lazyTxStmt) get() (*sql.Stmt, error) {
+	if l.stmt != nil {
+		return l.stmt, nil
+	}
+	s, err := l.tx.Prepare(l.sql)
+	if err != nil {
+		return nil, err
+	}
+	l.stmt = s
+	return s, nil
+}
+
+func (l *lazyTxStmt) exec(args ...any) (sql.Result, error) {
+	s, err := l.get()
+	if err != nil {
+		return nil, err
+	}
+	return s.Exec(args...)
+}
+
+func (l *lazyTxStmt) queryRow(args ...any) (*sql.Row, error) {
+	s, err := l.get()
+	if err != nil {
+		return nil, err
+	}
+	return s.QueryRow(args...), nil
+}
+
+func (l *lazyTxStmt) close() {
+	if l.stmt != nil {
+		_ = l.stmt.Close()
+	}
+}
+
+func newPriorEventState(e model.Event, origin DeviceOrigin) priorEventState {
+	return priorEventState{
+		genMS:        e.GenMS,
+		ttftMS:       e.TTFTMS,
+		durationMS:   e.DurationMS,
+		sessionID:    e.SessionID,
+		cwd:          e.CWD,
+		repo:         e.Repo,
+		gitBranch:    e.GitBranch,
+		appVersion:   e.AppVersion,
+		source:       e.Source,
+		deviceOrigin: string(origin),
+		provider:     e.Provider,
+		dedupKey:     e.DedupKey,
+	}
+}
+
 // insertEventsFromTx preserves InsertEventsFrom's merge and attribution rules
 // while allowing v2 payload application and its receipt to share one commit.
+// Statements are prepared lazily so pure duplicate batches compile 0 statements
+// and pure new-insert batches compile 1 statement instead of 10.
 func insertEventsFromTx(tx *sql.Tx, events []model.Event, receivedAt int64, origin DeviceOrigin) (eventApplyResult, error) {
 	result := eventApplyResult{}
 	prior, err := loadPriorEventState(tx, events)
 	if err != nil {
 		return result, err
 	}
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO events
+	insertStmt := &lazyTxStmt{tx: tx, sql: `INSERT OR IGNORE INTO events
 		(event_id, ts, device, device_origin, source, model, provider, account_label,
 		 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
 		 cache_1h_tokens, cache_5m_tokens, duration_ms, gen_ms, ttft_ms,
 		 session_id, cwd, git_branch, repo, app_version, received_at, dedup_key)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		return result, err
-	}
-	defer stmt.Close()
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`}
+	defer insertStmt.close()
+
 	insert := func(e model.Event) (bool, error) {
-		res, err := stmt.Exec(e.EventID, e.TS, e.Device, string(origin), e.Source, e.Model, e.Provider, e.AccountLabel,
+		res, err := insertStmt.exec(e.EventID, e.TS, e.Device, string(origin), e.Source, e.Model, e.Provider, e.AccountLabel,
 			e.InputTokens, e.OutputTokens, e.CacheReadTokens, e.CacheCreationTokens,
 			e.Cache1hTokens, e.Cache5mTokens, e.DurationMS, e.GenMS, e.TTFTMS,
 			e.SessionID, e.CWD, e.GitBranch, e.Repo, e.AppVersion, receivedAt, e.DedupKey)
@@ -615,76 +700,18 @@ func insertEventsFromTx(tx *sql.Tx, events []model.Event, receivedAt int64, orig
 		return n > 0, nil
 	}
 
-	// The dedup key's own statements (ADR-0020). `INSERT OR IGNORE` above already
-	// refuses a row whose key is taken — the unique index sees to that — but
-	// refusing is not enough on its own, for two reasons:
-	//
-	//   - which copy is kept must not depend on which file was scanned first. A
-	//     fork stamps its copy with the flush instant, so the copy's ts is
-	//     fiction: keeping it would paint an eleven-day-old turn onto the day the
-	//     fork happened. The rule is therefore data-driven — smaller ts wins —
-	//     and it is also provably the original, since a fork can only ever happen
-	//     after the generation it copies;
-	//   - the copies already in the database were written before the key existed.
-	//     They are found by backfilling the key onto rows that have none, which
-	//     is the same "fill a derived column, never a count" move ADR-0009 made
-	//     for gen_ms; the collision that follows is what identifies them.
-	keyOwner, err := tx.Prepare(keyOwnerSQL)
-	if err != nil {
-		return result, err
-	}
-	defer keyOwner.Close()
-	keyFill, err := tx.Prepare(`UPDATE events SET dedup_key = ?1 WHERE event_id = ?2 AND dedup_key = ''`)
-	if err != nil {
-		return result, err
-	}
-	defer keyFill.Close()
-	// The one statement in this file that removes a row, and the only one
-	// anywhere that can make a count go down. Its safety is not in a guard but in
-	// where it is called from: only after the store has both copies in hand and
-	// has established that they carry the same dedup key, and it only ever names
-	// the one of the two whose timestamp is later. CLAUDE.md records it as the
-	// single exception to "覆盖从不碰计数列", because being counted twice is a
-	// count problem by definition.
-	dropCopy, err := tx.Prepare(`DELETE FROM events WHERE event_id = ?`)
-	if err != nil {
-		return result, err
-	}
-	defer dropCopy.Close()
-
-	// Merging a second observation of an already-known event (ADR-0009 for
-	// gen_ms, ADR-0013 for the rest). Two things make this necessary: a rescan
-	// re-reads history that predates a derived column, and the proxy and the
-	// log can each see one half of the same request — the log knows the repo,
-	// the proxy knows the TTFT.
-	//
-	// The rules that keep this inside ADR-0004's idempotency guarantee:
-	//
-	//   - only ever FILL a column that is empty; never overwrite one that is
-	//     set, so no observation can churn another's value;
-	//   - no count column is on the list, so tokens and event totals cannot
-	//     move no matter how many times a request is observed;
-	//   - duration_ms is deliberately absent: on a log-owned row it means "gap
-	//     to the previous record" (ADR-0006, F8 work time), which is a
-	//     different quantity from the proxy's measured span.
-	//
-	// Because every guard fails once a row is complete, a repeat observation
-	// matches nothing and reports no change — `inserted` keeps meaning what it
-	// always meant, and dedup still shows up as 0.
-	numFill, err := tx.Prepare(
-		`UPDATE events SET gen_ms = CASE WHEN gen_ms = 0 AND ?1 > 0 THEN ?1 ELSE gen_ms END,
+	keyOwner := &lazyTxStmt{tx: tx, sql: keyOwnerSQL}
+	defer keyOwner.close()
+	keyFill := &lazyTxStmt{tx: tx, sql: `UPDATE events SET dedup_key = ?1 WHERE event_id = ?2 AND dedup_key = ''`}
+	defer keyFill.close()
+	dropCopy := &lazyTxStmt{tx: tx, sql: `DELETE FROM events WHERE event_id = ?`}
+	defer dropCopy.close()
+	numFill := &lazyTxStmt{tx: tx, sql: `UPDATE events SET gen_ms = CASE WHEN gen_ms = 0 AND ?1 > 0 THEN ?1 ELSE gen_ms END,
 		                   ttft_ms = CASE WHEN ttft_ms = 0 AND ?2 > 0 THEN ?2 ELSE ttft_ms END
 		 WHERE event_id = ?3
-		   AND ((gen_ms = 0 AND ?1 > 0) OR (ttft_ms = 0 AND ?2 > 0))`)
-	if err != nil {
-		return result, err
-	}
-	defer numFill.Close()
-
-	// Attribution only the log channel can see. A proxy row starts with these
-	// empty, and the log observation that follows fills them in.
-	textFill, err := tx.Prepare(
-		`UPDATE events SET session_id = CASE WHEN session_id = '' AND ?1 != '' THEN ?1 ELSE session_id END,
+		   AND ((gen_ms = 0 AND ?1 > 0) OR (ttft_ms = 0 AND ?2 > 0))`}
+	defer numFill.close()
+	textFill := &lazyTxStmt{tx: tx, sql: `UPDATE events SET session_id = CASE WHEN session_id = '' AND ?1 != '' THEN ?1 ELSE session_id END,
 		                   cwd        = CASE WHEN cwd        = '' AND ?2 != '' THEN ?2 ELSE cwd        END,
 		                   repo       = CASE WHEN repo       = '' AND ?3 != '' THEN ?3 ELSE repo       END,
 		                   git_branch = CASE WHEN git_branch = '' AND ?4 != '' THEN ?4 ELSE git_branch END,
@@ -694,147 +721,76 @@ func insertEventsFromTx(tx *sql.Tx, events []model.Event, receivedAt int64, orig
 			     OR (cwd = '' AND ?2 != '')
 			     OR (repo = '' AND ?3 != '')
 			     OR (git_branch = '' AND ?4 != '')
-			     OR (app_version = '' AND ?5 != ''))`)
-	if err != nil {
-		return result, err
-	}
-	defer textFill.Close()
+			     OR (app_version = '' AND ?5 != ''))`}
+	defer textFill.close()
+	durFill := &lazyTxStmt{tx: tx, sql: `UPDATE events SET duration_ms = ? WHERE event_id = ? AND duration_ms = 0 AND ? > 0`}
+	defer durFill.close()
+	promote := &lazyTxStmt{tx: tx, sql: `UPDATE events SET source = ?1 WHERE event_id = ?2 AND source = 'proxy' AND ?1 != 'proxy'`}
+	defer promote.close()
+	reattribute := &lazyTxStmt{tx: tx, sql: `UPDATE events SET device = ?1, device_origin = 'self'
+		 WHERE event_id = ?2 AND device_origin = 'observed' AND ?1 != ''`}
+	defer reattribute.close()
+	reclassify := &lazyTxStmt{tx: tx, sql: `UPDATE events SET provider = ?1
+		 WHERE event_id = ?2 AND ?3 > (` + providerRankSQL + `)`}
+	defer reclassify.close()
 
-	// duration_ms is the log channel's alone. Its meaning is "gap to the
-	// previous log record" (ADR-0006), which F8 work time reads; the proxy's
-	// measured span is a different quantity and stays out of this column. But
-	// the log must still be able to fill it when the proxy created the row
-	// first — otherwise proxied requests would silently drop out of work time.
-	durFill, err := tx.Prepare(
-		`UPDATE events SET duration_ms = ? WHERE event_id = ? AND duration_ms = 0 AND ? > 0`)
-	if err != nil {
-		return result, err
-	}
-	defer durFill.Close()
-
-	// The one sanctioned overwrite, and it goes one way only (ADR-0013): the
-	// tool is the source of a request, the proxy is merely how it was seen.
-	// The proxy almost always reports first — immediately, against a collector
-	// that polls — so without this every proxied request would be filed under
-	// `proxy` and the by-source history would break in half at the moment the
-	// proxy was switched on.
-	promote, err := tx.Prepare(
-		`UPDATE events SET source = ?1 WHERE event_id = ?2 AND source = 'proxy' AND ?1 != 'proxy'`)
-	if err != nil {
-		return result, err
-	}
-	defer promote.Close()
-
-	// The second sanctioned overwrite, and it goes one way only (ADR-0015): the
-	// machine that ran the request is its origin, a machine that merely holds a
-	// copy of the log is only an observer. Synced home directories are common
-	// (iCloud, rsync, a restored backup), and when the same log exists on two
-	// machines whichever one we scanned first would otherwise own the row
-	// forever — measured at 92% of a second Mac's events on real data.
-	//
-	// The `device_origin = 'observed'` guard carries both remaining rules: an
-	// observer can never take a row (this statement only runs for a self-report),
-	// and the first self-report keeps it (the guard fails on the second one).
-	// First-self-wins is a heuristic — the originating machine reports within
-	// seconds while a synced copy surfaces on the other machine later — not
-	// ground truth; see ADR-0015.
-	//
-	// Like `promote` it never touches a count column: which device column a
-	// request lands in has nothing to do with how many times it is charged.
-	reattribute, err := tx.Prepare(
-		`UPDATE events SET device = ?1, device_origin = 'self'
-		 WHERE event_id = ?2 AND device_origin = 'observed' AND ?1 != ''`)
-	if err != nil {
-		return result, err
-	}
-	defer reattribute.Close()
-
-	// The third sanctioned overwrite, and like the other two it goes one way
-	// only (ADR-0018). A rescan re-reads a log that predates the current
-	// classification rule and arrives with better evidence about which endpoint
-	// answered — the very case the reclassification exists for.
-	//
-	// One-way is enforced by comparing evidence strength (model.ProviderRank):
-	// the guard only fires when the incoming label outranks the stored one. That
-	// single comparison carries every rule ADR-0018 §5 asks for:
-	//
-	//   - idempotent and order-independent — replay the same evidence in any
-	//     order any number of times and the column settles on the strongest
-	//     label present, because the guard fails once it is there;
-	//   - a re-run of today's probe cannot rewrite a past billing conclusion,
-	//     since the two probe outcomes share a rank (§5.4);
-	//   - an event-level relay verdict still corrects a row the machine-level
-	//     probe had painted as subscription, because they are not the same
-	//     question and the event-level answer is the specific one (§3).
-	//
-	// Like `promote` and `reattribute`, it names one column and no count column
-	// is anywhere near it: which channel a request is billed to has nothing to
-	// do with how many times it is counted.
-	reclassify, err := tx.Prepare(
-		`UPDATE events SET provider = ?1
-		 WHERE event_id = ?2 AND ?3 > (` + providerRankSQL + `)`)
-	if err != nil {
-		return result, err
-	}
-	defer reclassify.Close()
+	insertedInTx := make(map[string]bool)
 
 	for _, e := range events {
 		if e.EventID == "" {
 			continue
 		}
-		// Pre-loaded state of this row if it already existed when the batch began.
-		// nil means "unknown to the pre-load" — a genuinely new event_id, or an
-		// intra-batch repeat of one just inserted — and every gate below then
-		// falls back to running its probe, i.e. the original behaviour.
 		var known *priorEventState
 		if st, ok := prior[e.EventID]; ok {
 			known = &st
 		}
 		stored := false
 		if known == nil {
-			// Not present at batch start: attempt the insert. It settles whether
-			// this is a new row or an intra-batch duplicate of one just inserted.
 			var err error
 			stored, err = insert(e)
 			if err != nil {
 				return result, err
 			}
 		}
-		// Fork/dedup decision (ADR-0020). It is skipped only when the pre-loaded
-		// row is proven to already own this exact key: dedup_key is unique, so a
-		// stored row carrying it IS the owner, and keyOwner could only report a
-		// plain repeat — the branch would fall through unchanged.
 		selfOwnsKey := known != nil && e.DedupKey != "" && known.dedupKey == e.DedupKey
 		if !stored && e.DedupKey != "" && !selfOwnsKey {
-			// Refused: either this event_id is known, or another row already
-			// holds this generation. Only the second case needs deciding.
+			row, err := keyOwner.queryRow(e.DedupKey)
+			if err != nil {
+				return result, err
+			}
 			var ownerID string
 			var ownerTS int64
-			switch err := keyOwner.QueryRow(e.DedupKey).Scan(&ownerID, &ownerTS); {
-			case err == sql.ErrNoRows: // the key is free; this is a plain event_id repeat
+			switch err := row.Scan(&ownerID, &ownerTS); {
+			case err == sql.ErrNoRows:
 			case err != nil:
 				return result, err
 			case ownerID != e.EventID && (e.TS > ownerTS || (e.TS == ownerTS && e.EventID > ownerID)):
-				// This one is the copy: the later ts, or on a tie (dsh keeps the
-				// original timestamps when it migrates a session, ADR-0041) the
-				// larger event_id, so the survivor never depends on arrival order.
-				// Drop it, including any row an earlier scan wrote for it back
-				// when nothing could tell.
-				r, err := dropCopy.Exec(e.EventID)
+				r, err := dropCopy.exec(e.EventID)
 				if err != nil {
 					return result, err
 				}
-				// deduped counts rows the database lost, not copies refused —
-				// that is the number the user can check against a row count.
 				n, _ := r.RowsAffected()
-				result.deduped += int(n)
+				if n > 0 {
+					delete(prior, e.EventID)
+					if insertedInTx[e.EventID] {
+						result.inserted--
+						delete(insertedInTx, e.EventID)
+					} else {
+						result.deduped += int(n)
+					}
+				}
 				continue
 			case ownerID != e.EventID:
-				// This one is the original and the stored row is the copy.
-				if _, err := dropCopy.Exec(ownerID); err != nil {
+				if _, err := dropCopy.exec(ownerID); err != nil {
 					return result, err
 				}
-				result.deduped++
+				delete(prior, ownerID)
+				if insertedInTx[ownerID] {
+					result.inserted--
+					delete(insertedInTx, ownerID)
+				} else {
+					result.deduped++
+				}
 				if stored, err = insert(e); err != nil {
 					return result, err
 				}
@@ -842,30 +798,26 @@ func insertEventsFromTx(tx *sql.Tx, events []model.Event, receivedAt int64, orig
 		}
 		if stored {
 			result.inserted++
+			insertedInTx[e.EventID] = true
+			prior[e.EventID] = newPriorEventState(e, origin)
 			continue
 		}
-		// Already known: contribute whatever this observation adds. Each guarded
-		// UPDATE runs only when the pre-loaded state (when we have it) shows it
-		// could change something. Every skip is provably a no-op — the SQL guard
-		// is the same predicate and would have affected zero rows — so the
-		// accepted/duplicate/mutated counts are identical to running them all.
-		// This is what turns a re-delivered FullReparse batch from ~eight probes
-		// per row into none (ADR-0030).
+
 		changed := false
 		if e.DedupKey != "" && (known == nil || known.dedupKey == "") {
-			// Backfill for a row written before ADR-0020. It cannot violate the
-			// index here: the branch above has just established that nothing else
-			// holds this key.
-			r, err := keyFill.Exec(e.DedupKey, e.EventID)
+			r, err := keyFill.exec(e.DedupKey, e.EventID)
 			if err != nil {
 				return result, err
 			}
 			if n, _ := r.RowsAffected(); n > 0 {
 				changed = true
+				if known != nil {
+					known.dedupKey = e.DedupKey
+				}
 			}
 		}
 		if e.Provider != "" && (known == nil || model.ProviderRank(e.Provider) > model.ProviderRank(known.provider)) {
-			r, err := reclassify.Exec(e.Provider, e.EventID, model.ProviderRank(e.Provider))
+			r, err := reclassify.exec(e.Provider, e.EventID, model.ProviderRank(e.Provider))
 			if err != nil {
 				return result, err
 			}
@@ -874,60 +826,96 @@ func insertEventsFromTx(tx *sql.Tx, events []model.Event, receivedAt int64, orig
 					result.reclassified = map[string]int{}
 				}
 				result.reclassified[e.Provider] += int(n)
+				if known != nil {
+					known.provider = e.Provider
+				}
 			}
 		}
 		if origin == OriginSelf && e.Device != "" && (known == nil || known.deviceOrigin == string(OriginObserved)) {
-			r, err := reattribute.Exec(e.Device, e.EventID)
+			r, err := reattribute.exec(e.Device, e.EventID)
 			if err != nil {
 				return result, err
 			}
 			if n, _ := r.RowsAffected(); n > 0 {
 				result.reattributed++
+				if known != nil {
+					known.deviceOrigin = string(OriginSelf)
+				}
 			}
 		}
 		if (e.GenMS > 0 || e.TTFTMS > 0) &&
 			(known == nil || (known.genMS == 0 && e.GenMS > 0) || (known.ttftMS == 0 && e.TTFTMS > 0)) {
-			r, err := numFill.Exec(e.GenMS, e.TTFTMS, e.EventID)
+			r, err := numFill.exec(e.GenMS, e.TTFTMS, e.EventID)
 			if err != nil {
 				return result, err
 			}
 			if n, _ := r.RowsAffected(); n > 0 {
 				changed = true
+				if known != nil {
+					if known.genMS == 0 && e.GenMS > 0 {
+						known.genMS = e.GenMS
+					}
+					if known.ttftMS == 0 && e.TTFTMS > 0 {
+						known.ttftMS = e.TTFTMS
+					}
+				}
 			}
 		}
 		if (e.SessionID != "" || e.CWD != "" || e.Repo != "" || e.GitBranch != "" || e.AppVersion != "") &&
 			(known == nil || textFillNeeded(known, e)) {
-			r, err := textFill.Exec(e.SessionID, e.CWD, e.Repo, e.GitBranch, e.AppVersion, e.EventID)
+			r, err := textFill.exec(e.SessionID, e.CWD, e.Repo, e.GitBranch, e.AppVersion, e.EventID)
 			if err != nil {
 				return result, err
 			}
 			if n, _ := r.RowsAffected(); n > 0 {
 				changed = true
+				if known != nil {
+					if known.sessionID == "" && e.SessionID != "" {
+						known.sessionID = e.SessionID
+					}
+					if known.cwd == "" && e.CWD != "" {
+						known.cwd = e.CWD
+					}
+					if known.repo == "" && e.Repo != "" {
+						known.repo = e.Repo
+					}
+					if known.gitBranch == "" && e.GitBranch != "" {
+						known.gitBranch = e.GitBranch
+					}
+					if known.appVersion == "" && e.AppVersion != "" {
+						known.appVersion = e.AppVersion
+					}
+				}
 			}
 		}
 		if e.Source != "" && e.Source != "proxy" {
-			// promote and durFill share this block because both only apply to a
-			// row the proxy created, but they carry independent guards — a codex
-			// row's duration_ms can still be filled while its source is left
-			// alone — so they are gated separately, not as one.
 			if known == nil || known.source == "proxy" {
-				r, err := promote.Exec(e.Source, e.EventID)
+				r, err := promote.exec(e.Source, e.EventID)
 				if err != nil {
 					return result, err
 				}
 				if n, _ := r.RowsAffected(); n > 0 {
 					changed = true
+					if known != nil {
+						known.source = e.Source
+					}
 				}
 			}
 			if e.DurationMS > 0 && (known == nil || known.durationMS == 0) {
-				r, err := durFill.Exec(e.DurationMS, e.EventID, e.DurationMS)
+				r, err := durFill.exec(e.DurationMS, e.EventID, e.DurationMS)
 				if err != nil {
 					return result, err
 				}
 				if n, _ := r.RowsAffected(); n > 0 {
 					changed = true
+					if known != nil {
+						known.durationMS = e.DurationMS
+					}
 				}
 			}
+		}
+		if known != nil {
+			prior[e.EventID] = *known
 		}
 		if changed {
 			result.filled++
