@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/suool/omnitoken/internal/model"
 )
@@ -103,6 +104,103 @@ func (s *Store) SaveHeartbeat(heartbeat model.Heartbeat, receivedAt int64) error
 		heartbeat.DeviceID, string(encoded), receivedAt,
 	)
 	return err
+}
+
+// ApplyHeartbeatV2 atomically applies a v2 heartbeat's process snapshot,
+// latest heartbeat payload, capabilities (only when changed), and device
+// last_seen_at in a single write transaction, returning whether any UI-visible
+// state transitioned so steady-state heartbeats do not spam SSE subscribers.
+func (s *Store) ApplyHeartbeatV2(record DeviceRecord, heartbeat model.Heartbeat, receivedAt int64, onlineWindowMS int64) (bool, error) {
+	encoded, err := json.Marshal(heartbeat)
+	if err != nil {
+		return false, fmt.Errorf("encode heartbeat: %w", err)
+	}
+	capsChanged := !slices.Equal(record.Capabilities, heartbeat.Capabilities)
+	var encodedCaps string
+	if capsChanged {
+		caps := heartbeat.Capabilities
+		if caps == nil {
+			caps = []string{}
+		}
+		rawCaps, err := json.Marshal(caps)
+		if err != nil {
+			return false, fmt.Errorf("encode device capabilities: %w", err)
+		}
+		encodedCaps = string(rawCaps)
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	procsChanged := false
+	if heartbeat.ProcessState != nil {
+		procsChanged, err = applyProcReportTx(tx, *heartbeat.ProcessState)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	var prevEncoded string
+	var prevReceived int64
+	hadPrev := false
+	if err := tx.QueryRow(
+		`SELECT heartbeat, received_at FROM device_heartbeats WHERE device_id = ?`,
+		heartbeat.DeviceID,
+	).Scan(&prevEncoded, &prevReceived); err == nil {
+		hadPrev = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO device_heartbeats(device_id, heartbeat, received_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(device_id) DO UPDATE SET
+			heartbeat = excluded.heartbeat,
+			received_at = excluded.received_at
+		WHERE excluded.received_at >= device_heartbeats.received_at`,
+		heartbeat.DeviceID, string(encoded), receivedAt,
+	); err != nil {
+		return false, err
+	}
+
+	var res sql.Result
+	if capsChanged {
+		res, err = tx.Exec(
+			`UPDATE devices SET capabilities = ?, last_seen_at = MAX(last_seen_at, ?) WHERE device_id = ?`,
+			encodedCaps, receivedAt, record.DeviceID,
+		)
+	} else {
+		res, err = tx.Exec(
+			`UPDATE devices SET last_seen_at = MAX(last_seen_at, ?) WHERE device_id = ?`,
+			receivedAt, record.DeviceID,
+		)
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := requireAffectedDevice(res); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+
+	notify := procsChanged || capsChanged || !hadPrev || record.LastSeenAt == 0 ||
+		(onlineWindowMS > 0 && receivedAt-record.LastSeenAt > onlineWindowMS)
+	if !notify && hadPrev {
+		var prevHB model.Heartbeat
+		if json.Unmarshal([]byte(prevEncoded), &prevHB) != nil ||
+			prevHB.AgentVersion != heartbeat.AgentVersion ||
+			prevHB.QueuedBatches != heartbeat.QueuedBatches ||
+			!slices.Equal(prevHB.Warnings, heartbeat.Warnings) {
+			notify = true
+		}
+	}
+	return notify, nil
 }
 
 func (s *Store) LatestHeartbeat(deviceID string) (model.Heartbeat, int64, error) {

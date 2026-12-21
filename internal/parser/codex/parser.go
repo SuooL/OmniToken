@@ -30,6 +30,7 @@ package codex
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -150,14 +151,23 @@ func parse(r io.Reader, device string, trusted func(string) bool) (res model.Par
 	var subscriptionSeen bool
 	seq := 0
 	for {
-		line, err := br.ReadString('\n')
+		rawLine, nBytes, overflow, err := model.ReadBoundedLine(br, model.DefaultMaxLogLineBytes)
 		if err != nil {
 			applySessionChannel(res.Events, ctx.provider, subscriptionSeen, trusted)
 			return res
 		}
-		res.Consumed += int64(len(line))
+		res.Consumed += nBytes
+		if overflow {
+			continue
+		}
+		if !codexRelevantLine(rawLine) {
+			if tsMS := extractCodexTimestampMS(rawLine); tsMS > 0 {
+				prevMS = tsMS
+			}
+			continue
+		}
 		var e entry
-		if err := json.Unmarshal([]byte(line), &e); err != nil {
+		if err := json.Unmarshal(rawLine, &e); err != nil {
 			continue
 		}
 		// Advance the session clock on EVERY timestamped line (turn context,
@@ -265,6 +275,36 @@ func parse(r io.Reader, device string, trusted func(string) bool) (res model.Par
 
 // maxSpanMS clamps one event's derived duration (ADR-0006).
 const maxSpanMS = 30 * 60 * 1000
+
+var (
+	kwSessionMeta = []byte("session_meta")
+	kwTurnContext = []byte("turn_context")
+	kwEventMsg    = []byte("event_msg")
+	kwTimestamp   = []byte(`"timestamp":"`)
+)
+
+func codexRelevantLine(line []byte) bool {
+	return bytes.Contains(line, kwEventMsg) ||
+		bytes.Contains(line, kwTurnContext) ||
+		bytes.Contains(line, kwSessionMeta)
+}
+
+func extractCodexTimestampMS(line []byte) int64 {
+	i := bytes.Index(line, kwTimestamp)
+	if i < 0 {
+		return 0
+	}
+	rest := line[i+len(kwTimestamp):]
+	j := bytes.IndexByte(rest, '"')
+	if j <= 0 || j > 64 {
+		return 0
+	}
+	t, err := time.Parse(time.RFC3339Nano, string(rest[:j]))
+	if err != nil {
+		return 0
+	}
+	return t.UnixMilli()
+}
 
 // replayToleranceMS is how far a closing record's own line timestamp may sit
 // from the completion instant recorded inside it before the turn is treated as

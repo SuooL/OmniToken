@@ -208,3 +208,29 @@ func TestSetupBacksUpBeforeWriting(t *testing.T) {
 		t.Errorf("backup = %q, want the original bytes", raw)
 	}
 }
+
+func TestSetupQuotesBinaryPathWithSpacesWhenSlotIsFree(t *testing.T) {
+	dir := t.TempDir()
+	settings := filepath.Join(dir, "settings.json")
+	data := filepath.Join(dir, "data")
+	spacedBin := "/Applications/Omni Token/omnitoken"
+
+	first, err := Setup(settings, data, spacedBin, time.Now())
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if first.AlreadyDone {
+		t.Fatal("first install marked AlreadyDone")
+	}
+	wantCmd := "'/Applications/Omni Token/omnitoken' statusline"
+	if got := statusCmd(t, readJSON(t, settings)); got != wantCmd {
+		t.Fatalf("command = %q, want %q", got, wantCmd)
+	}
+	second, err := Setup(settings, data, spacedBin, time.Now())
+	if err != nil {
+		t.Fatalf("second Setup: %v", err)
+	}
+	if !second.AlreadyDone {
+		t.Fatal("second install with spaced binary path was not idempotent")
+	}
+}

@@ -67,7 +67,7 @@ func (s *Store) EventPage(f EventFilter, limit, offset int) ([]model.Event, erro
 	rows, err := s.rdb.Query(
 		`SELECT event_id, ts, device, source, model, provider, account_label,
 		        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-		        cache_1h_tokens, cache_5m_tokens, duration_ms, ttft_ms,
+		        cache_1h_tokens, cache_5m_tokens, duration_ms, gen_ms, ttft_ms,
 		        session_id, cwd, git_branch, repo, app_version
 		 FROM events WHERE `+where+`
 		 ORDER BY ts DESC LIMIT ? OFFSET ?`,
@@ -81,7 +81,7 @@ func (s *Store) EventPage(f EventFilter, limit, offset int) ([]model.Event, erro
 		var e model.Event
 		if err := rows.Scan(&e.EventID, &e.TS, &e.Device, &e.Source, &e.Model, &e.Provider, &e.AccountLabel,
 			&e.InputTokens, &e.OutputTokens, &e.CacheReadTokens, &e.CacheCreationTokens,
-			&e.Cache1hTokens, &e.Cache5mTokens, &e.DurationMS, &e.TTFTMS,
+			&e.Cache1hTokens, &e.Cache5mTokens, &e.DurationMS, &e.GenMS, &e.TTFTMS,
 			&e.SessionID, &e.CWD, &e.GitBranch, &e.Repo, &e.AppVersion); err != nil {
 			return nil, err
 		}

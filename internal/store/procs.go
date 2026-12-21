@@ -1,8 +1,6 @@
 package store
 
 import (
-	"database/sql"
-	"errors"
 	"time"
 
 	"github.com/suool/omnitoken/internal/model"
@@ -76,57 +74,8 @@ func (s *Store) ApplyProcReport(r model.ProcReport) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-
-	var prev int64
-	err = tx.QueryRow(`SELECT observed_at FROM live_reports WHERE device = ?`, r.Device).Scan(&prev)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	if prev > r.ObservedAt {
-		return false, nil
-	}
-
-	known := map[int]bool{}
-	rows, err := tx.Query(`SELECT pid FROM live_sessions WHERE device = ?`, r.Device)
+	changed, err := applyProcReportTx(tx, r)
 	if err != nil {
-		return false, err
-	}
-	for rows.Next() {
-		var pid int
-		if err := rows.Scan(&pid); err != nil {
-			rows.Close()
-			return false, err
-		}
-		known[pid] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	changed := len(known) != len(r.Sessions)
-
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO live_sessions
-		(device, pid, source, started_at, observed_at) VALUES (?,?,?,?,?)`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	for _, ps := range r.Sessions {
-		if !known[ps.PID] {
-			changed = true
-		}
-		if _, err := stmt.Exec(r.Device, ps.PID, ps.Source, ps.StartedAt, r.ObservedAt); err != nil {
-			return false, err
-		}
-	}
-	if _, err := tx.Exec(
-		`DELETE FROM live_sessions WHERE device = ? AND observed_at < ?`,
-		r.Device, r.ObservedAt); err != nil {
-		return false, err
-	}
-	if _, err := tx.Exec(
-		`INSERT OR REPLACE INTO live_reports (device, observed_at) VALUES (?,?)`,
-		r.Device, r.ObservedAt); err != nil {
 		return false, err
 	}
 	return changed, tx.Commit()

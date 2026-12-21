@@ -203,3 +203,41 @@ func TestQuotaUsesWindowMinutesAndIncludesAntigravity(t *testing.T) {
 		t.Errorf("expected only tightest antigravity 5h bucket (65%%), got: %s", line)
 	}
 }
+
+func TestStatuslineDeduplicatesMultiDeviceQuotasPerLabel(t *testing.T) {
+	now := time.Now()
+	reset5h := now.Add(2 * time.Hour).UnixMilli()
+	resetWk := now.Add(96 * time.Hour).UnixMilli()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/overview") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"today": map[string]any{"total_tokens": 100}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"quotas": []map[string]any{
+			{"device": "srv1", "source": "claude-code", "scope": "five_hour", "window_minutes": 300, "used_percent": 41,
+				"resets_at": reset5h, "observed_at": now.Add(-2 * time.Minute).UnixMilli(), "expired": false},
+			{"device": "mac", "source": "claude-code", "scope": "five_hour", "window_minutes": 300, "used_percent": 48,
+				"resets_at": reset5h, "observed_at": now.UnixMilli(), "expired": false},
+			{"device": "srv1", "source": "codex", "scope": "primary", "window_minutes": 300, "used_percent": 22,
+				"resets_at": reset5h, "observed_at": now.Add(-3 * time.Minute).UnixMilli(), "expired": false},
+			{"device": "mac", "source": "codex", "scope": "primary", "window_minutes": 300, "used_percent": 29,
+				"resets_at": reset5h + 5000, "observed_at": now.UnixMilli(), "expired": false},
+			{"device": "mac", "source": "codex", "scope": "secondary", "window_minutes": 10080, "used_percent": 44,
+				"resets_at": resetWk, "observed_at": now.UnixMilli(), "expired": false},
+		}})
+	}))
+	defer srv.Close()
+	cfg := Config{Server: srv.URL, CachePath: filepath.Join(t.TempDir(), "c.json"), NoColor: true}
+	line := runLine(t, cfg, sessionJSON)
+	if strings.Count(line, "5h ") != 2 { // "5h 48%" + "cx5h 29%"
+		t.Fatalf("multi-device quotas duplicated in status line: %s", line)
+	}
+	for _, want := range []string{"5h 48%", "cx5h 29%", "cx周 44%"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("line missing freshest reading %q: %s", want, line)
+		}
+	}
+	if strings.Contains(line, "41%") || strings.Contains(line, "22%") {
+		t.Errorf("stale device reading leaked into status line: %s", line)
+	}
+}

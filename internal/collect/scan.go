@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +21,11 @@ import (
 	"github.com/suool/omnitoken/internal/parser/gemini"
 )
 
-const sinkBatch = 2000
+const (
+	sinkBatch          = 2000
+	crossScanChunkSize = 64
+	quotaChunkOrdinal  = -1
+)
 
 // Sink delivers a batch of events durably (DB insert or HTTP push).
 // A file's offset is only committed after its events are accepted.
@@ -79,28 +84,38 @@ func LocalSpecs(claudeDirs, codexDirs, dshDirs, antigravityDirs, geminiDirs []st
 	}
 }
 
-// ScanSources incrementally parses all *.jsonl under each spec's dirs,
+// ScanSources incrementally parses all matched log files under each spec's dirs,
 // attributing events to device and resolving repos via resolveRepo.
 // quotaSink may be nil.
 //
 // notBefore is the start of collection for this source: events with an earlier
 // timestamp are dropped instead of being handed to the sink, and an event
-// exactly at that instant is kept. The zero time means no window. It exists for
-// SSH hosts (SSHHost.Since) — adding a machine years after the fact should not
-// back-import its whole log history — and is left zero for this machine's own
-// logs, which are the one set of logs we can attribute with confidence.
+// exactly at that instant is kept. The zero time means no window.
 func ScanSources(specs []SourceSpec, device string, st *State, resolveRepo func(string) string, sink Sink, quotaSink QuotaSink, notBefore time.Time) (int, error) {
+	if st != nil {
+		st.BeginBatch()
+	}
 	total := 0
+	var scanErr error
 	for _, spec := range specs {
 		for _, f := range listFiles(spec.Dirs, spec.Match) {
 			n, err := scanFile(f, spec, device, st, resolveRepo, sink, quotaSink, notBefore)
 			total += n
 			if err != nil {
-				return total, err
+				scanErr = err
+				break
 			}
 		}
+		if scanErr != nil {
+			break
+		}
 	}
-	return total, nil
+	if st != nil {
+		if flushErr := st.EndBatch(); scanErr == nil && flushErr != nil {
+			scanErr = flushErr
+		}
+	}
+	return total, scanErr
 }
 
 // dropBefore removes events older than notBefore. The boundary instant itself
@@ -172,6 +187,10 @@ func scanFile(path string, spec SourceSpec, device string, st *State, resolveRep
 	if !resuming && info.Size() == offset {
 		return 0, nil
 	}
+	modTimeNano := info.ModTime().UnixNano()
+	if !resuming && st.SkipUnconsumed(path, info.Size(), modTimeNano) {
+		return 0, nil
+	}
 
 	start, end := offset, info.Size()
 	if resuming {
@@ -195,6 +214,13 @@ func scanFile(path string, spec SourceSpec, device string, st *State, resolveRep
 		res = spec.Parse(io.LimitReader(fh, end-start), device, st.TurnStartFor(path))
 	}
 	if !resuming {
+		if res.Consumed == 0 {
+			// Mid-write JSON/zstd frame or incomplete trailing JSONL line: preserve
+			// committed offset and cross-scan chunks untouched and retry only after
+			// size or mtime advances.
+			st.MarkUnconsumed(path, info.Size(), modTimeNano)
+			return 0, nil
+		}
 		end = start + res.Consumed
 		if err := st.BeginScan(path, start, end, res.TurnStartMS); err != nil {
 			return 0, fmt.Errorf("begin scan state for %s: %w", path, err)
@@ -212,52 +238,55 @@ func scanFile(path string, spec SourceSpec, device string, st *State, resolveRep
 			events[i].Repo = st.RepoFor(device, events[i].CWD, resolveRepo)
 		}
 	}
-	// A FullReparse file re-reads from byte zero on every growth, so without a
-	// cross-scan record its whole event set would be re-delivered each scan. Only
-	// a non-resumed FullReparse pass consults and rebuilds that record; a resumed
-	// pass or an incremental source keeps the original behaviour (ADR-0032).
-	crossScan := spec.FullReparse && !resuming
-	var nextChunks map[int]string
-	if crossScan {
-		nextChunks = make(map[int]string)
+
+	var (
+		eventsToDeliver []model.Event
+		quotasToDeliver []model.QuotaSnapshot
+		nextChunks      map[int]string
+	)
+	if spec.FullReparse {
+		eventsToDeliver, nextChunks, err = selectFullReparseEvents(path, events, st)
+		if err != nil {
+			return 0, fmt.Errorf("identify event chunks for %s: %w", path, err)
+		}
+		if quotaSink != nil && len(res.Quotas) > 0 {
+			quotasToDeliver, err = selectFullReparseQuotas(path, res.Quotas, st, nextChunks)
+			if err != nil {
+				return 0, fmt.Errorf("identify quota chunks for %s: %w", path, err)
+			}
+		}
+	} else {
+		eventsToDeliver = events
+		if quotaSink != nil && len(res.Quotas) > 0 {
+			quotasToDeliver = collapseConsecutiveQuotas(res.Quotas)
+		}
 	}
-	for start := 0; start < len(events); start += sinkBatch {
-		end := min(start+sinkBatch, len(events))
-		ordinal := start / sinkBatch
-		key, err := logicalDeliveryKey("events", ordinal, events[start:end])
+
+	for bStart := 0; bStart < len(eventsToDeliver); bStart += sinkBatch {
+		bEnd := min(bStart+sinkBatch, len(eventsToDeliver))
+		ordinal := bStart / sinkBatch
+		batch := eventsToDeliver[bStart:bEnd]
+		key, err := logicalDeliveryKey("events", ordinal, batch)
 		if err != nil {
 			return 0, fmt.Errorf("identify event batch for %s: %w", path, err)
-		}
-		if crossScan {
-			// Carry every ordinal's current key forward, delivered or not, so the
-			// committed record reflects the whole file and prunes stale ordinals.
-			nextChunks[ordinal] = key
-			if st.ChunkDelivered(path, ordinal, key) {
-				continue // identical bytes already delivered under a committed offset
-			}
 		}
 		if st.DeliveryDone(path, key) {
 			continue
 		}
-		if err := sink(events[start:end]); err != nil {
+		if err := sink(batch); err != nil {
 			return 0, err // do not commit offset; retry next scan
 		}
 		if err := st.MarkDeliveryDone(path, key); err != nil {
 			return 0, fmt.Errorf("persist event delivery for %s: %w", path, err)
 		}
 	}
-	if quotaSink != nil && len(res.Quotas) > 0 {
-		key, err := logicalDeliveryKey("quotas", 0, res.Quotas)
+	if quotaSink != nil && len(quotasToDeliver) > 0 {
+		key, err := logicalDeliveryKey("quotas", 0, quotasToDeliver)
 		if err != nil {
 			return 0, fmt.Errorf("identify quota batch for %s: %w", path, err)
 		}
-		const quotaChunkOrdinal = -1
-		if crossScan {
-			nextChunks[quotaChunkOrdinal] = key
-		}
-		alreadyCommitted := crossScan && st.ChunkDelivered(path, quotaChunkOrdinal, key)
-		if !alreadyCommitted && !st.DeliveryDone(path, key) {
-			if err := quotaSink(res.Quotas); err != nil {
+		if !st.DeliveryDone(path, key) {
+			if err := quotaSink(quotasToDeliver); err != nil {
 				return 0, fmt.Errorf("quota sink for %s: %w", path, err)
 			}
 			if err := st.MarkDeliveryDone(path, key); err != nil {
@@ -271,7 +300,160 @@ func scanFile(path string, spec SourceSpec, device string, st *State, resolveRep
 	if err := st.Commit(path, end, inFlight.TurnStartMS, nextChunks); err != nil {
 		return 0, fmt.Errorf("commit state for %s: %w", path, err)
 	}
-	return len(events), nil
+	return len(eventsToDeliver), nil
+}
+
+// selectFullReparseEvents partitions a FullReparse event stream into compact
+// cross-scan sub-chunks (64 events) and verifies committed prefix digests on
+// growing frontier chunks so appending 1 event delivers only that 1 event,
+// while still re-delivering any sub-chunk whose earlier events mutated (e.g.
+// Codex closeTurn backfilling gen_ms or applySessionChannel promotion).
+func selectFullReparseEvents(path string, events []model.Event, st *State) ([]model.Event, map[int]string, error) {
+	nextChunks := make(map[int]string, (len(events)+crossScanChunkSize-1)/crossScanChunkSize+1)
+	var toDeliver []model.Event
+	for start := 0; start < len(events); start += crossScanChunkSize {
+		end := min(start+crossScanChunkSize, len(events))
+		ordinal := start / crossScanChunkSize
+		chunk := events[start:end]
+		key, err := crossScanKey("events", ordinal, len(chunk), chunk)
+		if err != nil {
+			return nil, nil, err
+		}
+		nextChunks[ordinal] = key
+		prevKey := st.ChunkKey(path, ordinal)
+		if prevKey == key {
+			continue
+		}
+		if prevCount, ok := parseCrossScanCount("events", ordinal, prevKey); ok && prevCount < len(chunk) {
+			prefixKey, err := crossScanKey("events", ordinal, prevCount, chunk[:prevCount])
+			if err != nil {
+				return nil, nil, err
+			}
+			if prefixKey == prevKey {
+				toDeliver = append(toDeliver, chunk[prevCount:]...)
+				continue
+			}
+		}
+		toDeliver = append(toDeliver, chunk...)
+	}
+	return toDeliver, nextChunks, nil
+}
+
+// selectFullReparseQuotas verifies the committed quota prefix for a FullReparse
+// file and returns only newly appended quota snapshots (collapsed for
+// consecutive unchanged steps).
+func selectFullReparseQuotas(path string, quotas []model.QuotaSnapshot, st *State, nextChunks map[int]string) ([]model.QuotaSnapshot, error) {
+	key, err := crossScanKey("quotas", 0, len(quotas), quotas)
+	if err != nil {
+		return nil, err
+	}
+	nextChunks[quotaChunkOrdinal] = key
+	prevKey := st.ChunkKey(path, quotaChunkOrdinal)
+	if prevKey == key {
+		return nil, nil
+	}
+	if prevCount, ok := parseCrossScanCount("quotas", 0, prevKey); ok && prevCount < len(quotas) {
+		prefixKey, err := crossScanKey("quotas", 0, prevCount, quotas[:prevCount])
+		if err != nil {
+			return nil, err
+		}
+		if prefixKey == prevKey {
+			return collapseConsecutiveQuotas(quotas[prevCount:]), nil
+		}
+	}
+	return collapseConsecutiveQuotas(quotas), nil
+}
+
+type quotaSeriesKey struct {
+	device        string
+	source        string
+	limitID       string
+	scope         string
+	windowMinutes int
+}
+
+type quotaStateKey struct {
+	usedPercent float64
+	windowHour  int64
+	planType    string
+}
+
+// collapseConsecutiveQuotas removes redundant intermediate identical readings
+// within a single quota batch while keeping every distinct state transition's
+// earliest observation and each series' final observation (for UI freshness).
+func collapseConsecutiveQuotas(qs []model.QuotaSnapshot) []model.QuotaSnapshot {
+	if len(qs) <= 2 {
+		return qs
+	}
+	lastState := make(map[quotaSeriesKey]quotaStateKey, 4)
+	pendingTail := make(map[quotaSeriesKey]*model.QuotaSnapshot, 4)
+	var seriesOrder []quotaSeriesKey
+	out := make([]model.QuotaSnapshot, 0, min(len(qs), 16))
+
+	for _, q := range qs {
+		sk := quotaSeriesKey{
+			device:        q.Device,
+			source:        q.Source,
+			limitID:       q.LimitID,
+			scope:         q.Scope,
+			windowMinutes: q.WindowMinutes,
+		}
+		st := quotaStateKey{
+			usedPercent: q.UsedPercent,
+			windowHour:  q.ResetsAt / 3_600_000,
+			planType:    q.PlanType,
+		}
+		prev, seen := lastState[sk]
+		if !seen {
+			seriesOrder = append(seriesOrder, sk)
+			lastState[sk] = st
+			out = append(out, q)
+			continue
+		}
+		if prev == st {
+			qCopy := q
+			pendingTail[sk] = &qCopy
+			continue
+		}
+		delete(pendingTail, sk)
+		lastState[sk] = st
+		out = append(out, q)
+	}
+	for _, sk := range seriesOrder {
+		if tail := pendingTail[sk]; tail != nil {
+			out = append(out, *tail)
+		}
+	}
+	return out
+}
+
+func crossScanKey(kind string, ordinal, count int, payload any) (string, error) {
+	canonical, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return fmt.Sprintf("%s:%d:%d:%x", kind, ordinal, count, sum[:16]), nil
+}
+
+func parseCrossScanCount(kind string, ordinal int, key string) (int, bool) {
+	if key == "" {
+		return 0, false
+	}
+	prefix := fmt.Sprintf("%s:%d:", kind, ordinal)
+	rest, ok := strings.CutPrefix(key, prefix)
+	if !ok {
+		return 0, false
+	}
+	countStr, digestHex, ok := strings.Cut(rest, ":")
+	if !ok || digestHex == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(countStr)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func logicalDeliveryKey(kind string, ordinal int, payload any) (string, error) {

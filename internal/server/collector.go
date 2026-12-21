@@ -3,6 +3,7 @@ package server
 import (
 	"log"
 	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/suool/omnitoken/internal/collect"
@@ -11,8 +12,9 @@ import (
 )
 
 const (
-	sshMinInterval = time.Minute
-	sshJitterMax   = 15 * time.Second
+	sshMinInterval          = time.Minute
+	sshJitterMax            = 15 * time.Second
+	localProcRefreshCadence = 30 * time.Second
 )
 
 type sshScheduler struct {
@@ -56,9 +58,9 @@ func (s *Server) runCollectors() {
 	// SSE subscribers exactly like HTTP ingest does (references.md).
 	probe := collect.NewCachedProber(10 * time.Minute)
 	insert := func(events []model.Event, origin store.DeviceOrigin) error {
-		inserted, err := s.store.InsertEventsFrom(events, time.Now().UnixMilli(), origin)
+		inserted, err := s.store.InsertEventsFrom(events, s.currentTime().UnixMilli(), origin)
 		if err == nil && inserted > 0 {
-			s.bcast.Notify()
+			s.notifyLiveChange()
 		}
 		return err
 	}
@@ -75,7 +77,7 @@ func (s *Server) runCollectors() {
 	quotaSink := func(qs []model.QuotaSnapshot) error {
 		inserted, err := s.store.InsertQuotas(qs)
 		if err == nil && inserted > 0 {
-			s.bcast.Notify()
+			s.notifyLiveChange()
 		}
 		return err
 	}
@@ -94,10 +96,16 @@ func (s *Server) runCollectors() {
 	quotaReader := collect.NewStatusQuotaReader(s.cfg.DeviceName, s.cfg.StatuslineCachePath)
 	// The server machine collects its own process state the same way an agent
 	// does (ADR-0012) — it is just another monitored machine.
+	var lastProcSessions []model.ProcSession
+	var lastProcCommit time.Time
 	procSink := func() {
-		report, err := collect.LiveProcesses(s.cfg.DeviceName, time.Now())
+		now := s.currentTime()
+		report, err := collect.LiveProcesses(s.cfg.DeviceName, now)
 		if err != nil {
 			log.Printf("collect[procs]: %v", err)
+			return
+		}
+		if !lastProcCommit.IsZero() && now.Sub(lastProcCommit) < localProcRefreshCadence && slices.Equal(lastProcSessions, report.Sessions) {
 			return
 		}
 		changed, err := s.store.ApplyProcReport(report)
@@ -105,8 +113,10 @@ func (s *Server) runCollectors() {
 			log.Printf("collect[procs]: store: %v", err)
 			return
 		}
+		lastProcSessions = append(lastProcSessions[:0], report.Sessions...)
+		lastProcCommit = now
 		if changed {
-			s.bcast.Notify()
+			s.notifyLiveChange()
 		}
 	}
 	for {

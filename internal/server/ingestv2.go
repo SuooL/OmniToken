@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/suool/omnitoken/internal/model"
 	"github.com/suool/omnitoken/internal/store"
@@ -28,7 +27,7 @@ func (s *Server) handleIngestV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	receivedAt := time.Now().UnixMilli()
+	receivedAt := s.currentTime().UnixMilli()
 	if rejected := model.ValidateIngestEnvelope(envelope); len(rejected) > 0 {
 		writeIngestV2Ack(w, http.StatusUnprocessableEntity, model.IngestAckV2{
 			ProtocolVersion: model.IngestProtocolV2,
@@ -61,8 +60,8 @@ func (s *Server) handleIngestV2(w http.ResponseWriter, r *http.Request) {
 		writeIngestV2Error(w, http.StatusInternalServerError, "store_error")
 		return
 	}
-	if result.Mutated && s.bcast != nil {
-		s.bcast.Notify()
+	if result.Mutated {
+		s.notifyLiveChange()
 	}
 	writeIngestV2Ack(w, http.StatusOK, result.Ack)
 }

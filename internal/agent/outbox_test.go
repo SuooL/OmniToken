@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -373,5 +376,100 @@ func TestOutboxQuarantinesPermanentRejectWithoutBlockingQueue(t *testing.T) {
 	raw, err := outbox.PeekRaw()
 	if err != nil || raw.BatchID != outboxBatchB || raw.Sequence != 2 {
 		t.Fatalf("next batch after quarantine = %#v, err=%v; want batch B seq 2", raw, err)
+	}
+}
+
+func TestOutboxEnablesIncrementalAutoVacuumAndReclaimsFreedPagesOnAcknowledge(t *testing.T) {
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "legacy-outbox.db")
+
+	// Simulate a pre-existing v1 outbox created with SQLite's default auto_vacuum = NONE (0).
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		CREATE TABLE outbox_batches (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			batch_id TEXT NOT NULL UNIQUE,
+			envelope BLOB NOT NULL,
+			payload_bytes INTEGER NOT NULL,
+			enqueued_at INTEGER NOT NULL
+		);
+		CREATE TABLE outbox_meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);
+		INSERT INTO outbox_meta(key, value) VALUES ('last_sequence', '0');
+		PRAGMA user_version = 1;
+	`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	outbox := openTestOutbox(t, legacyPath, DefaultOutboxMaxBytes)
+	var autoVacuum int
+	if err := outbox.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil {
+		t.Fatal(err)
+	}
+	if autoVacuum != 2 {
+		t.Fatalf("legacy outbox auto_vacuum = %d, want 2 (INCREMENTAL)", autoVacuum)
+	}
+	var journalLimit int64
+	if err := outbox.db.QueryRow(`PRAGMA journal_size_limit`).Scan(&journalLimit); err != nil {
+		t.Fatal(err)
+	}
+	if journalLimit <= 0 {
+		t.Fatalf("outbox journal_size_limit = %d, want positive cap", journalLimit)
+	}
+
+	// Enqueue ~1.2 MiB across 12 batches so SQLite allocates hundreds of pages,
+	// checkpoint so pages sit in the main DB file, then acknowledge all of them.
+	bigCWD := strings.Repeat("/workspace/segment", 6000) // ~108 KiB per batch
+	var assigned []model.IngestEnvelopeV2
+	for i := 0; i < 12; i++ {
+		env := outboxEnvelope(fmt.Sprintf("018f2d5a-7b31-7d98-bf8e-%012x", i+100), 0)
+		env.Events[0].CWD = bigCWD
+		got, err := outbox.EnqueueNext(env)
+		if err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+		assigned = append(assigned, got)
+	}
+	if _, err := outbox.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	peakInfo, err := os.Stat(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peakInfo.Size() < 1<<20 {
+		t.Fatalf("peak outbox size = %d, expected >= 1 MiB", peakInfo.Size())
+	}
+
+	for _, env := range assigned {
+		if err := outbox.Acknowledge(ackFor(env)); err != nil {
+			t.Fatalf("ack %s: %v", env.BatchID, err)
+		}
+	}
+	if _, err := outbox.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	var freelist int
+	if err := outbox.db.QueryRow(`PRAGMA freelist_count`).Scan(&freelist); err != nil {
+		t.Fatal(err)
+	}
+	if freelist >= 16 {
+		t.Fatalf("freelist_count after draining outbox = %d, want < 16 (incremental_vacuum not run)", freelist)
+	}
+	afterInfo, err := os.Stat(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterInfo.Size() >= peakInfo.Size()/4 {
+		t.Fatalf("outbox.db did not shrink after drain: peak=%d after=%d", peakInfo.Size(), afterInfo.Size())
 	}
 }

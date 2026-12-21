@@ -416,3 +416,45 @@ func TestHeartbeatJitterAndFailureBackoff(t *testing.T) {
 		t.Fatalf("upload auth reject delay=%v, want 15m", got)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestReleaseAuthTransportStripsCredentialsOnCrossOriginRedirect(t *testing.T) {
+	var seenHeaders []http.Header
+	tr := &releaseAuthTransport{
+		expectedScheme: "https",
+		expectedHost:   "hub.example.test:8443",
+		bearerToken:    "device-secret",
+		deviceID:       outboxDeviceID,
+		relayToken:     "relay-secret",
+		base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			seenHeaders = append(seenHeaders, req.Header.Clone())
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       http.NoBody,
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	reqHub, _ := http.NewRequest(http.MethodGet, "https://hub.example.test:8443/api/v2/releases/v0.7.3/SHA256SUMS", nil)
+	if _, err := tr.RoundTrip(reqHub); err != nil {
+		t.Fatal(err)
+	}
+	reqCDN, _ := http.NewRequest(http.MethodGet, "https://objects.githubusercontent.com/release-asset", nil)
+	if _, err := tr.RoundTrip(reqCDN); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(seenHeaders) != 2 {
+		t.Fatalf("seen requests = %d, want 2", len(seenHeaders))
+	}
+	if seenHeaders[0].Get("Authorization") == "" || seenHeaders[0].Get(deviceIDHeader) == "" || seenHeaders[0].Get(relayTokenHeader) == "" {
+		t.Fatalf("hub request missing credentials: %+v", seenHeaders[0])
+	}
+	if seenHeaders[1].Get("Authorization") != "" || seenHeaders[1].Get(deviceIDHeader) != "" || seenHeaders[1].Get(relayTokenHeader) != "" {
+		t.Fatalf("cross-origin request leaked credentials: %+v", seenHeaders[1])
+	}
+}

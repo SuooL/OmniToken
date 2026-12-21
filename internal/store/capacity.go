@@ -406,15 +406,21 @@ func CapacityForWindowWithSource(source string, prior int64, priorOK bool, token
 // it again after more history arrives simply sharpens what is there.
 func (s *Store) BackfillCapacity(since time.Time) (int, error) {
 	rows, err := s.rdb.Query(
-		`SELECT source, scope, window_minutes, resets_at, used_percent, observed_at
+		`SELECT sub.source, sub.scope, sub.window_minutes, sub.resets_at, sub.used_percent, sub.observed_at
 		 FROM (SELECT source, scope, window_minutes, resets_at, used_percent, observed_at,
 		              ROW_NUMBER() OVER (
 		                PARTITION BY source, scope, window_minutes, resets_at / 3600000
 		                ORDER BY used_percent DESC, observed_at ASC) AS rn
 		       FROM quota_snapshots
 		       WHERE observed_at >= ? AND resets_at > 0 AND observed_at <= resets_at
-		         AND used_percent >= CASE WHEN source = 'antigravity' THEN ? ELSE ? END)
-		 WHERE rn = 1`,
+		         AND used_percent >= CASE WHEN source = 'antigravity' THEN ? ELSE ? END) sub
+		 LEFT JOIN quota_capacity qc
+		   ON qc.source = sub.source
+		  AND qc.scope = sub.scope
+		  AND qc.window_minutes = sub.window_minutes
+		  AND qc.window_id = sub.resets_at / 3600000
+		 WHERE sub.rn = 1
+		   AND (qc.peak_percent IS NULL OR sub.used_percent > qc.peak_percent)`,
 		since.UnixMilli(), capacityFractionalMinPeak, capacityMinPeak)
 	if err != nil {
 		return 0, err

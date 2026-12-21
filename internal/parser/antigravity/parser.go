@@ -67,12 +67,15 @@ func ParsePath(path string, r io.Reader, device string, turnStartMS int64) (res 
 	var stepIndices []int64
 	res.TurnStartMS = turnStartMS
 	for {
-		line, err := br.ReadString('\n')
+		rawLine, nBytes, overflow, err := model.ReadBoundedLine(br, model.DefaultMaxLogLineBytes)
 		if err != nil {
 			break
 		}
-		res.Consumed += int64(len(line))
-		rec, ok := decodeLine(line)
+		res.Consumed += nBytes
+		if overflow {
+			continue
+		}
+		rec, ok := decodeLine(string(rawLine))
 		if !ok {
 			continue
 		}

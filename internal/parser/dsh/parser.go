@@ -36,9 +36,14 @@ import (
 	"github.com/suool/omnitoken/internal/model"
 )
 
+const (
+	dshMaxZstdWindowBytes   = 32 << 20
+	dshMaxDecompressedBytes = 512 << 20
+)
+
 var dshZstdPool = sync.Pool{
 	New: func() any {
-		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(dshMaxZstdWindowBytes))
 		if err != nil {
 			return nil
 		}
@@ -140,7 +145,7 @@ func Parse(r io.Reader, device string, _ int64) (res model.ParseResult) {
 	dec, _ := dshZstdPool.Get().(*zstd.Decoder)
 	if dec == nil {
 		var err error
-		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(dshMaxZstdWindowBytes))
 		if err != nil {
 			return res
 		}
@@ -154,14 +159,14 @@ func Parse(r io.Reader, device string, _ int64) (res model.ParseResult) {
 		dshZstdPool.Put(dec)
 	}()
 
-	br := bufio.NewReaderSize(dec, 256<<10)
+	br := bufio.NewReaderSize(io.LimitReader(dec, dshMaxDecompressedBytes), 256<<10)
 	var sessionID, cwd, curProvider, curModel string
 	steps := map[string]*stepTiming{}
 	for {
-		text, rerr := br.ReadString('\n')
-		if len(text) > 0 {
+		rawLine, _, overflow, rerr := model.ReadBoundedLineOrEOF(br, model.DefaultMaxLogLineBytes)
+		if !overflow && len(rawLine) > 0 {
 			var rec record
-			if json.Unmarshal([]byte(text), &rec) == nil {
+			if json.Unmarshal(rawLine, &rec) == nil {
 				switch rec.Type {
 				case "session":
 					sessionID = rec.ID

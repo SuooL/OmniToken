@@ -233,6 +233,7 @@ func fetch(cfg Config) (*serverData, error) {
 			WindowMinutes int     `json:"window_minutes"`
 			UsedPercent   float64 `json:"used_percent"`
 			ResetsAt      int64   `json:"resets_at"`
+			ObservedAt    int64   `json:"observed_at"`
 			Expired       bool    `json:"expired"`
 		} `json:"quotas"`
 	}
@@ -250,6 +251,13 @@ func fetch(cfg Config) (*serverData, error) {
 		d.TodayCost = c.RealUSD + c.EquivalentUSD + c.UnknownUSD
 	}
 	now := time.Now().UnixMilli()
+	type pickedQuota struct {
+		line       quotaLine
+		windowHour int64
+		observedAt int64
+	}
+	bestByLabel := map[string]pickedQuota{}
+	var labelOrder []string
 	var agTight5h, agTightWk *quotaLine
 	for _, q := range quota.Quotas {
 		// Only authoritative primary windows belong on a status line; an
@@ -300,11 +308,29 @@ func fetch(cfg Config) (*serverData, error) {
 		if q.Source == "codex" {
 			label = "cx" + label
 		}
-		d.Quotas = append(d.Quotas, quotaLine{
-			Label:       label,
-			UsedPercent: q.UsedPercent,
-			RemainMin:   remainMin,
-		})
+		cand := pickedQuota{
+			line: quotaLine{
+				Label:       label,
+				UsedPercent: q.UsedPercent,
+				RemainMin:   remainMin,
+			},
+			windowHour: q.ResetsAt / 3_600_000,
+			observedAt: q.ObservedAt,
+		}
+		prev, seen := bestByLabel[label]
+		if !seen {
+			labelOrder = append(labelOrder, label)
+			bestByLabel[label] = cand
+			continue
+		}
+		if cand.windowHour > prev.windowHour ||
+			(cand.windowHour == prev.windowHour && cand.observedAt > prev.observedAt) ||
+			(cand.windowHour == prev.windowHour && cand.observedAt == prev.observedAt && cand.line.UsedPercent > prev.line.UsedPercent) {
+			bestByLabel[label] = cand
+		}
+	}
+	for _, label := range labelOrder {
+		d.Quotas = append(d.Quotas, bestByLabel[label].line)
 	}
 	if agTight5h != nil {
 		d.Quotas = append(d.Quotas, *agTight5h)
@@ -332,11 +358,25 @@ func writeCache(path string, d *serverData) {
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if os.WriteFile(tmp, data, 0o644) == nil {
-		os.Rename(tmp, path)
+	tmp, err := os.CreateTemp(dir, ".statusline-cache-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 	}
 }

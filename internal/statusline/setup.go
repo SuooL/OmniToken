@@ -108,6 +108,7 @@ func SetupTarget(target, settingsPath, dataDir, selfPath string, now time.Time) 
 	existing := existingCommand(settings)
 	scriptPath := filepath.Join(dataDir, scriptName)
 
+	directCmd := formatDirectCommand(selfPath)
 	switch {
 	case existing == scriptPath:
 		res.AlreadyDone, res.ScriptPath = true, scriptPath
@@ -115,7 +116,7 @@ func SetupTarget(target, settingsPath, dataDir, selfPath string, now time.Time) 
 			res.Wrapped = st.WrappedCommand
 		}
 		return res, nil
-	case existing != "" && strings.Contains(existing, "omnitoken statusline"):
+	case existing != "" && (strings.Contains(existing, "omnitoken statusline") || existing == directCmd):
 		// Already ours and already rendering; wrapping it would only add a
 		// process for no gain.
 		res.AlreadyDone = true
@@ -130,7 +131,7 @@ func SetupTarget(target, settingsPath, dataDir, selfPath string, now time.Time) 
 
 	if existing == "" {
 		// Nothing to preserve: OmniToken can render the line itself.
-		res.BackupPath, err = writeSettings(settingsPath, settings, selfPath+" statusline", now)
+		res.BackupPath, err = writeSettings(settingsPath, settings, directCmd, now)
 		if err != nil {
 			return res, err
 		}
@@ -272,6 +273,13 @@ printf '%s' "$input" | ` + wrapped + `
 // shellQuote wraps a path in single quotes so spaces and the like survive.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func formatDirectCommand(selfPath string) string {
+	if strings.ContainsAny(selfPath, " \t'\"\\$&;|<>()`") {
+		return shellQuote(selfPath) + " statusline"
+	}
+	return selfPath + " statusline"
 }
 
 func saveHookStateFile(dataDir, stateName string, st hookState) error {

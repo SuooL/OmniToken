@@ -18,6 +18,8 @@ const (
 	RateLimitsFileName            = "rate-limits.json"
 	AntigravityRateLimitsFileName = "antigravity-rate-limits.json"
 	maxResetWindowSeconds         = 366 * 86400
+	rateLimitsHeartbeatInterval   = 5 * time.Minute
+	rateLimitsResetJitterSeconds  = 60
 )
 
 // RateLimitsFile is the on-disk hand-off. Deliberately close to the payload
@@ -147,7 +149,42 @@ func parseAntigravityResetUnix(resetTime string, resetInSeconds int64, now time.
 	return 0
 }
 
+func shouldSkipRateLimitsWrite(path string, next RateLimitsFile) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var prev RateLimitsFile
+	if err := json.Unmarshal(raw, &prev); err != nil {
+		return false
+	}
+	if prev.Source != next.Source || len(prev.Windows) != len(next.Windows) {
+		return false
+	}
+	age := next.ObservedAt - prev.ObservedAt
+	if age < 0 || age >= rateLimitsHeartbeatInterval.Milliseconds() {
+		return false
+	}
+	for scope, nw := range next.Windows {
+		pw, ok := prev.Windows[scope]
+		if !ok || pw.UsedPercent != nw.UsedPercent {
+			return false
+		}
+		diff := nw.ResetsAt - prev.Windows[scope].ResetsAt
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > rateLimitsResetJitterSeconds {
+			return false
+		}
+	}
+	return true
+}
+
 func writeRateLimitsFile(path string, out RateLimitsFile) {
+	if shouldSkipRateLimitsWrite(path, out) {
+		return
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}

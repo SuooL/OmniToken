@@ -231,3 +231,38 @@ func TestAuthPersistsAndProtectsShell(t *testing.T) {
 		t.Fatal("RP identity changed silently")
 	}
 }
+
+func TestLoginBeginFloodBehindReverseProxyDoesNotLockOutCodeLoginAndPrunesExpiredSessions(t *testing.T) {
+	a := testAuth(t)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+
+	// Seed an expired session directly and confirm authenticating prunes it.
+	if _, err := a.db.Exec("INSERT INTO sessions VALUES ('expired_hash', ?, ?)", now.Add(-time.Hour).Unix(), now.Add(-31*24*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 30 /auth/passkey/login/begin calls from the shared reverse-proxy RemoteAddr
+	// must NOT exhaust the /auth/code attempt bucket for the legitimate owner.
+	for i := 0; i < 30; i++ {
+		_ = call(a, "POST", "/auth/passkey/login/begin", testOrigin, "{}")
+	}
+
+	code, err := a.GenerateCode(10 * time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]string{"code": code})
+	w := call(a, "POST", "/auth/code", testOrigin, string(body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("owner locked out of /auth/code by /login/begin noise: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	var expiredCount int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM sessions WHERE token_hash='expired_hash'").Scan(&expiredCount); err != nil {
+		t.Fatal(err)
+	}
+	if expiredCount != 0 {
+		t.Fatalf("expired session survived new login: count=%d", expiredCount)
+	}
+}

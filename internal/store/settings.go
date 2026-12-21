@@ -45,14 +45,12 @@ func (s *Store) GetSetting(key string) (string, error) {
 	return v, nil
 }
 
-// SetSetting upserts a value.
+// SetSetting upserts a value when it differs from the stored one.
 func (s *Store) SetSetting(key, value string) error {
-	if err := s.ensureSettings(); err != nil {
-		return err
-	}
 	_, err := s.db.Exec(
 		`INSERT INTO app_settings (key, value) VALUES (?, ?)
-		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value
+		 WHERE app_settings.value != excluded.value`, key, value)
 	return err
 }
 

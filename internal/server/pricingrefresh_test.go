@@ -155,23 +155,29 @@ func TestPricingRefreshAndSettingsReloadAreRaceFree(t *testing.T) {
 	s.cfg.DBPath = filepath.Join(t.TempDir(), "usage.db")
 	client := testPricingClient(t, true)
 	var wg sync.WaitGroup
+	errs := make(chan error, 12)
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 3; j++ {
 				if err := s.ReloadPricing(); err != nil {
-					t.Error(err)
+					errs <- err
 				}
 				s.Prices().Lookup("new-model-0")
 				s.pricingUpdateStatus()
 			}
 		}()
 	}
-	if err := s.refreshPricing(context.Background(), client); err != nil {
-		t.Fatal(err)
-	}
+	refreshErr := s.refreshPricing(context.Background(), client)
 	wg.Wait()
+	close(errs)
+	if refreshErr != nil {
+		t.Fatal(refreshErr)
+	}
+	for err := range errs {
+		t.Error(err)
+	}
 	if _, ok := s.Prices().Lookup("new-model-0"); !ok {
 		t.Fatal("reload lost refreshed catalog")
 	}
