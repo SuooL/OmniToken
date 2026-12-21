@@ -17,8 +17,11 @@ import (
 )
 
 const (
-	outboxSchemaVersion   = 2
-	DefaultOutboxMaxBytes = 64 << 20
+	outboxSchemaVersion           = 2
+	DefaultOutboxMaxBytes         = 64 << 20
+	outboxJournalSizeLimit        = 4 << 20
+	outboxVacuumFreelistThreshold = 16
+	outboxIncrementalVacuumPages  = 256
 )
 
 // RawBatch is the wire-ready oldest outbox entry alongside its envelope
@@ -93,6 +96,8 @@ func (o *Outbox) initialize() error {
 		`PRAGMA journal_mode = WAL`,
 		`PRAGMA synchronous = NORMAL`,
 		`PRAGMA busy_timeout = 5000`,
+		fmt.Sprintf(`PRAGMA journal_size_limit = %d`, outboxJournalSizeLimit),
+		`PRAGMA temp_store = MEMORY`,
 	} {
 		if _, err := o.db.Exec(pragma); err != nil {
 			return fmt.Errorf("configure outbox: %w", err)
@@ -103,7 +108,7 @@ func (o *Outbox) initialize() error {
 		return fmt.Errorf("unsupported outbox schema version %d", version)
 	}
 	if version == outboxSchemaVersion {
-		return nil
+		return o.ensureIncrementalAutoVacuum()
 	}
 
 	tx, err := o.beginImmediate()
@@ -169,7 +174,38 @@ func (o *Outbox) initialize() error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit outbox migration: %w", err)
 	}
+	return o.ensureIncrementalAutoVacuum()
+}
+
+func (o *Outbox) ensureIncrementalAutoVacuum() error {
+	var mode int
+	if err := o.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		return fmt.Errorf("read outbox auto_vacuum: %w", err)
+	}
+	if mode == 2 { // INCREMENTAL
+		return nil
+	}
+	if _, err := o.db.Exec(`PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+		return fmt.Errorf("configure outbox incremental auto_vacuum: %w", err)
+	}
+	if _, err := o.db.Exec(`VACUUM`); err != nil {
+		return fmt.Errorf("vacuum outbox for incremental auto_vacuum: %w", err)
+	}
 	return nil
+}
+
+func (o *Outbox) maybeReclaimPages() {
+	var freelist int
+	if err := o.db.QueryRow(`PRAGMA freelist_count`).Scan(&freelist); err != nil || freelist < outboxVacuumFreelistThreshold {
+		return
+	}
+	_, _ = o.db.Exec(fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, outboxIncrementalVacuumPages))
+	if freelist > outboxIncrementalVacuumPages {
+		var hasRows int
+		if err := o.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM outbox_batches)`).Scan(&hasRows); err == nil && hasRows == 0 {
+			_, _ = o.db.Exec(`PRAGMA incremental_vacuum`)
+		}
+	}
 }
 
 func (o *Outbox) beginImmediate() (*sql.Tx, error) {
@@ -432,6 +468,7 @@ func (o *Outbox) Acknowledge(ack model.IngestAckV2) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit acknowledgement: %w", err)
 	}
+	o.maybeReclaimPages()
 	return nil
 }
 
@@ -474,7 +511,7 @@ func (o *Outbox) QuarantineOldest(batchID string, httpStatus int, reason string)
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit quarantine: %w", err)
 	}
-	_, _ = o.db.Exec(`PRAGMA incremental_vacuum(64)`)
+	o.maybeReclaimPages()
 	return nil
 }
 

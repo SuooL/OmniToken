@@ -2,6 +2,7 @@ package collect
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,13 +11,25 @@ import (
 
 const negativeRepoCacheTTL = 5 * time.Minute
 
+type unconsumedStamp struct {
+	size        int64
+	modTimeNano int64
+}
+
 // State tracks per-file read offsets and the cwd→repo cache so scans are
-// incremental. It is persisted after every successful sink delivery, so a
-// crash can only cause re-parsing (which ingestion dedup absorbs), never loss.
+// incremental. Inside ScanSources, intermediate mutations (BeginScan,
+// MarkDeliveryDone, RepoFor, Commit) are coalesced in memory and flushed once
+// as compact JSON when the scan pass completes or aborts, so a crash can only
+// cause re-parsing (which ingestion dedup absorbs), never data loss.
 type State struct {
-	mu        sync.Mutex
-	path      string
-	negRepoAt map[string]time.Time
+	mu         sync.Mutex
+	path       string
+	batchDepth int
+	dirty      bool
+	writes     int64
+	negRepoAt  map[string]time.Time
+	unconsumed map[string]unconsumedStamp
+
 	Files     map[string]int64  `json:"files"`       // abs path -> committed offset
 	RepoByCWD map[string]string `json:"repo_by_cwd"` // cwd -> normalized repo (non-empty persisted; empty cached in memory with TTL)
 	// TurnStart carries each file's in-flight turn start across incremental
@@ -29,15 +42,11 @@ type State struct {
 	// therefore survive process restart without consuming outbox capacity
 	// again when a later batch was blocked.
 	InFlight map[string]InFlightScan `json:"in_flight,omitempty"`
-	// Chunks records, per FullReparse file, the content key of the last chunk
+	// Chunks records, per FullReparse file, the content key of the last sub-chunk
 	// delivered at each ordinal, and unlike InFlight it survives Commit
-	// (ADR-0032). A FullReparse file re-reads from byte zero on every growth, so
-	// without this its whole event set is re-delivered each scan; with it, a
-	// chunk whose bytes are unchanged since its last committed delivery is
-	// skipped. Every key in here names content already delivered under a
-	// committed offset, so a skip is always safe — never data loss, at worst a
-	// stale key that fails to match and re-delivers (which ingestion dedup
-	// absorbs). Only FullReparse scans ever write it.
+	// (ADR-0032). Each key encodes both item count and digest so an active
+	// growing session can verify its committed prefix and deliver only the
+	// newly appended events and quotas rather than re-enqueuing the whole chunk.
 	Chunks map[string]map[int]string `json:"chunks,omitempty"`
 }
 
@@ -101,49 +110,106 @@ func newState(path string) *State {
 	}
 }
 
+// BeginBatch defers disk persistence until the matching EndBatch call so a
+// multi-step / multi-file scan cycle rewrites agent-state.json at most once.
+func (s *State) BeginBatch() {
+	s.mu.Lock()
+	s.batchDepth++
+	s.mu.Unlock()
+}
+
+// EndBatch completes a batch started with BeginBatch and flushes pending
+// mutations in a single compact atomic write when the outermost batch exits.
+func (s *State) EndBatch() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.batchDepth > 0 {
+		s.batchDepth--
+	}
+	if s.batchDepth == 0 && s.dirty {
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
+		s.dirty = false
+	}
+	return nil
+}
+
+func (s *State) persistOrDirtyLocked() error {
+	if s.batchDepth > 0 {
+		s.dirty = true
+		return nil
+	}
+	if err := s.saveLocked(); err != nil {
+		return err
+	}
+	s.dirty = false
+	return nil
+}
+
 // ResetOffsets forgets every file offset so the next pass re-reads all logs
 // from the start. Returns how many files were forgotten.
 //
-// This is how a derived column gets backfilled into history. ADR-0009 added
-// gen_ms and promised exactly this, but without an entry point the promise was
-// never kept: on a real install 493 of 24,516 events had it — only the ones
-// collected after the parser changed.
-//
-// Re-reading cannot corrupt anything. Ingestion is keyed by event_id
-// (ADR-0004), so every re-observed event is ignored on insert; the only writes
-// are the derived-column fills, which are guarded to run once per row. Counts,
-// costs and event totals come out identical.
-//
-// The cwd→repo cache is deliberately kept. It is expensive to rebuild (a git
-// probe per directory) and has nothing to do with what the parsers derive.
-//
-// TurnStart goes with the offsets: it describes the boundary an offset sits at
-// (ADR-0009), so keeping it while resetting the offset would make the first
-// re-read measure from a turn start that belongs to bytes far ahead of it.
+// The cwd→repo cache is deliberately kept. TurnStart, InFlight, and Chunks go
+// with the offsets so re-reads measure from clean boundaries.
 func (s *State) ResetOffsets() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := len(s.Files)
 	oldFiles, oldTurnStart, oldInFlight, oldChunks := s.Files, s.TurnStart, s.InFlight, s.Chunks
+	oldUnconsumed := s.unconsumed
 	s.Files = map[string]int64{}
 	s.TurnStart = map[string]int64{}
 	s.InFlight = map[string]InFlightScan{}
 	s.Chunks = map[string]map[int]string{}
+	s.unconsumed = nil
 	if err := s.saveLocked(); err != nil {
 		s.Files, s.TurnStart, s.InFlight, s.Chunks = oldFiles, oldTurnStart, oldInFlight, oldChunks
+		s.unconsumed = oldUnconsumed
 		return n, err
 	}
+	s.dirty = false
 	return n, nil
 }
 
 // ChunkDelivered reports whether the chunk at this ordinal was last delivered
-// with exactly this content key under a committed offset (ADR-0032). A true
-// result means the identical bytes already reached the sink, so re-delivering
-// them would only be absorbed by ingestion dedup.
+// with exactly this content key under a committed offset (ADR-0032).
 func (s *State) ChunkDelivered(file string, ordinal int, key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.Chunks[file][ordinal] == key
+}
+
+// ChunkKey returns the last committed cross-scan key for (file, ordinal), or "".
+func (s *State) ChunkKey(file string, ordinal int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Chunks[file][ordinal]
+}
+
+// SkipUnconsumed reports whether file still has the exact same size and mtime
+// as a prior scan that returned Consumed == 0 (e.g. mid-write JSON/zstd frame
+// or incomplete trailing JSONL line), avoiding repeated disk reads and state
+// churn until the writer flushes more bytes.
+func (s *State) SkipUnconsumed(file string, size, modTimeNano int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unconsumed == nil {
+		return false
+	}
+	st, ok := s.unconsumed[file]
+	return ok && st.size == size && st.modTimeNano == modTimeNano
+}
+
+// MarkUnconsumed records a (size, mtime) stamp for a file whose latest scan
+// consumed zero bytes.
+func (s *State) MarkUnconsumed(file string, size, modTimeNano int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unconsumed == nil {
+		s.unconsumed = map[string]unconsumedStamp{}
+	}
+	s.unconsumed[file] = unconsumedStamp{size: size, modTimeNano: modTimeNano}
 }
 
 func (s *State) Offset(file string) int64 {
@@ -176,17 +242,13 @@ func (s *State) BeginScan(file string, start, end, turnStartMS int64) error {
 	if _, ok := s.InFlight[file]; ok {
 		return nil
 	}
-	scan := InFlightScan{
+	s.InFlight[file] = InFlightScan{
 		Start:       start,
 		End:         end,
 		TurnStartMS: turnStartMS,
 		Delivered:   map[string]bool{},
 	}
-	s.InFlight[file] = scan
-	if err := s.saveLocked(); err != nil {
-		delete(s.InFlight, file)
-		return err
-	}
+	s.dirty = true
 	return nil
 }
 
@@ -206,27 +268,19 @@ func (s *State) MarkDeliveryDone(file, key string) error {
 	if scan.Delivered[key] {
 		return nil
 	}
-	oldDelivered := scan.Delivered
-	scan.Delivered = cloneDelivered(oldDelivered)
+	scan.Delivered = cloneDelivered(scan.Delivered)
 	scan.Delivered[key] = true
 	s.InFlight[file] = scan
-	if err := s.saveLocked(); err != nil {
-		scan.Delivered = oldDelivered
-		s.InFlight[file] = scan
-		return err
-	}
+	s.dirty = true
 	return nil
 }
 
 // DiscardScan drops a file's in-flight ledger and its cross-scan chunk keys,
-// used when the file was truncated or replaced (ADR-0032): the byte boundary the
-// keys described no longer exists, so the next pass re-reads and re-establishes
-// them. Clearing is conservative — a replaced file with an identical prefix
-// would be safe to skip anyway, but re-reading it costs only a dedup-absorbed
-// repeat.
+// used when the file was truncated or replaced (ADR-0032).
 func (s *State) DiscardScan(file string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.unconsumed, file)
 	scan, hadScan := s.InFlight[file]
 	chunks, hadChunks := s.Chunks[file]
 	if !hadScan && !hadChunks {
@@ -234,7 +288,7 @@ func (s *State) DiscardScan(file string) error {
 	}
 	delete(s.InFlight, file)
 	delete(s.Chunks, file)
-	if err := s.saveLocked(); err != nil {
+	if err := s.persistOrDirtyLocked(); err != nil {
 		if hadScan {
 			s.InFlight[file] = scan
 		}
@@ -246,20 +300,29 @@ func (s *State) DiscardScan(file string) error {
 	return nil
 }
 
-// Commit advances a file's offset and its turn-start carry together. They must
-// move as one: the carry describes the boundary the offset sits at, so storing
-// one without the other would make the next read measure from the wrong place.
 // Commit advances a file's offset, its turn-start carry, and (for FullReparse
-// scans) its cross-scan chunk keys together, so all three are persisted in the
-// one save that also records the offset. chunks is nil for non-FullReparse or
-// resumed scans, which leave the existing keys untouched (ADR-0032).
+// scans) its cross-scan chunk keys together.
 func (s *State) Commit(file string, offset, turnStartMS int64, chunks map[int]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.unconsumed, file)
+
 	oldOffset, hadOffset := s.Files[file]
 	oldTurnStart, hadTurnStart := s.TurnStart[file]
 	oldScan, hadScan := s.InFlight[file]
 	oldChunks, hadChunks := s.Chunks[file]
+
+	changed := !hadOffset || oldOffset != offset || hadScan
+	if turnStartMS > 0 && (!hadTurnStart || oldTurnStart != turnStartMS) {
+		changed = true
+	}
+	if chunks != nil && (!hadChunks || !maps.Equal(oldChunks, chunks)) {
+		changed = true
+	}
+	if !changed && !s.dirty {
+		return nil
+	}
+
 	s.Files[file] = offset
 	if turnStartMS > 0 {
 		s.TurnStart[file] = turnStartMS
@@ -269,9 +332,13 @@ func (s *State) Commit(file string, offset, turnStartMS int64, chunks map[int]st
 		if s.Chunks == nil {
 			s.Chunks = map[string]map[int]string{}
 		}
-		s.Chunks[file] = chunks
+		if len(chunks) == 0 {
+			delete(s.Chunks, file)
+		} else {
+			s.Chunks[file] = chunks
+		}
 	}
-	if err := s.saveLocked(); err != nil {
+	if err := s.persistOrDirtyLocked(); err != nil {
 		if hadOffset {
 			s.Files[file] = oldOffset
 		} else {
@@ -327,24 +394,48 @@ func (s *State) RepoFor(device, cwd string, resolve func(string) string) string 
 		return ""
 	}
 	delete(s.negRepoAt, key)
-	s.RepoByCWD[key] = repo
-	_ = s.saveLocked()
+	if s.RepoByCWD[key] != repo {
+		s.RepoByCWD[key] = repo
+		_ = s.persistOrDirtyLocked()
+	}
 	return repo
 }
 
 func (s *State) saveLocked() error {
-	data, err := json.MarshalIndent(s, "", " ")
+	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, s.path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	s.writes++
+	return nil
+}
+
+func (s *State) writeCount() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writes
 }
 
 func cloneDelivered(src map[string]bool) map[string]bool {
