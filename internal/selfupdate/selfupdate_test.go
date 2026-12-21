@@ -258,4 +258,18 @@ func TestRestartDetectionOnLinuxAndDarwin(t *testing.T) {
 	if len(restartedMac) != 1 || restartedMac[0] != "com.omnitoken.agent" {
 		t.Fatalf("darwin restarted = %v, calls = %v", restartedMac, macCalls)
 	}
+
+	// macOS where com.omnitoken.agent is NOT loaded in launchd must skip kickstart without error.
+	restartedUnloaded, err := restartServices(context.Background(), "darwin", true, nil, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "launchctl" && len(args) > 0 && args[0] == "print" {
+			return []byte("Could not find service"), fmt.Errorf("exit status 113")
+		}
+		if name == "launchctl" && len(args) > 0 && args[0] == "kickstart" {
+			return []byte("Could not find service"), fmt.Errorf("exit status 113")
+		}
+		return nil, nil
+	})
+	if err != nil || len(restartedUnloaded) != 0 {
+		t.Fatalf("unloaded darwin launchd agent should be skipped cleanly: restarted=%v err=%v", restartedUnloaded, err)
+	}
 }

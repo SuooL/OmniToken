@@ -94,6 +94,13 @@ func newProxyHandler(cfg Config, sink func([]model.Event) error) *proxyHandler {
 	for k, v := range cfg.Upstreams {
 		ups[strings.Trim(k, "/")] = v
 	}
+	var transport http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.MaxIdleConns = 128
+		cloned.MaxIdleConnsPerHost = 32
+		transport = cloned
+	}
 	return &proxyHandler{
 		device:    cfg.Device,
 		upstreams: ups,
@@ -102,7 +109,8 @@ func newProxyHandler(cfg Config, sink func([]model.Event) error) *proxyHandler {
 		// call, so nothing leaks. Never auto-follow redirects so caller auth
 		// headers (x-api-key, Authorization) cannot be replayed to another host.
 		client: &http.Client{
-			Timeout: 0,
+			Timeout:   0,
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -276,8 +284,9 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// can carry the measured span there without changing that meaning.
 		ev.DurationMS = duration.Milliseconds()
 	}
-	// Async so a slow sink never delays finishing the client's response.
-	go p.emitter.emit(ev)
+	// Non-blocking enqueue so a slow sink never delays finishing the client's
+	// response or piles up per-request goroutines.
+	p.emitter.emit(ev)
 }
 
 // splitProxyPrefix splits "/anthropic/v1/messages" into ("anthropic", "/v1/messages").
@@ -357,7 +366,11 @@ func credentialKind(h http.Header, query url.Values) string {
 	if h.Get("x-api-key") != "" || h.Get("x-goog-api-key") != "" || query.Get("key") != "" {
 		return credAPIKey // API-key header or Gemini ?key= query param; OAuth never uses these
 	}
-	tok := strings.TrimSpace(strings.TrimPrefix(h.Get("Authorization"), "Bearer "))
+	auth := strings.TrimSpace(h.Get("Authorization"))
+	tok := ""
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		tok = strings.TrimSpace(auth[7:])
+	}
 	switch {
 	case tok == "":
 		return ""
@@ -460,12 +473,15 @@ func writeProxyErr(w http.ResponseWriter, code int, msg string) {
 // proxyWireUsage covers both provider dialects; which fields are set decides
 // the semantics (see merge).
 type proxyWireUsage struct {
-	// Anthropic dialect (input_tokens EXCLUDES cache reads/writes)
+	// Anthropic & OpenAI Responses API dialect
 	InputTokens              int64 `json:"input_tokens"`
 	OutputTokens             int64 `json:"output_tokens"`
 	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
-	// OpenAI dialect (prompt_tokens INCLUDES cached_tokens)
+	InputTokensDetails       *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	// OpenAI Chat Completions dialect (prompt_tokens INCLUDES cached_tokens)
 	PromptTokens        int64 `json:"prompt_tokens"`
 	CompletionTokens    int64 `json:"completion_tokens"`
 	PromptTokensDetails *struct {
@@ -565,6 +581,11 @@ func (o *usageObserver) sseLine(line string) {
 			Model string          `json:"model"`
 			Usage *proxyWireUsage `json:"usage"`
 		} `json:"message"` // Anthropic message_start wraps usage in message
+		Response *struct {
+			ID    string          `json:"id"`
+			Model string          `json:"model"`
+			Usage *proxyWireUsage `json:"usage"`
+		} `json:"response"` // OpenAI Responses API response.completed wraps usage in response
 		Usage         *proxyWireUsage  `json:"usage"`         // Anthropic message_delta / OpenAI chunks
 		UsageMetadata *geminiWireUsage `json:"usageMetadata"` // Google Gemini SSE chunks
 	}
@@ -585,6 +606,14 @@ func (o *usageObserver) sseLine(line string) {
 		}
 		if ev.Message.Usage != nil {
 			o.merge(ev.Message.Usage)
+		}
+	}
+	if ev.Response != nil {
+		if ev.Response.Model != "" {
+			o.model = ev.Response.Model
+		}
+		if ev.Response.Usage != nil {
+			o.merge(ev.Response.Usage)
 		}
 	}
 	if ev.Usage != nil {
@@ -620,6 +649,16 @@ func (o *usageObserver) merge(u *proxyWireUsage) {
 		o.acc.input = u.PromptTokens - cached
 		o.acc.cacheRead = cached
 		o.acc.output = u.CompletionTokens
+		return
+	}
+	if u.InputTokensDetails != nil {
+		// OpenAI Responses API: input_tokens includes input_tokens_details.cached_tokens.
+		cached := min(u.InputTokensDetails.CachedTokens, u.InputTokens)
+		o.acc.input = u.InputTokens - cached
+		o.acc.cacheRead = cached
+		if u.OutputTokens > 0 {
+			o.acc.output = u.OutputTokens
+		}
 		return
 	}
 	if u.InputTokens > 0 {
@@ -678,23 +717,67 @@ func (o *usageObserver) result() (proxyTokens, string, string) {
 // (newest proxyRingCap kept) and are re-sent in front of the next batch; the
 // server's idempotent ingest (event_id PK) makes any overlap harmless.
 type proxyEmitter struct {
-	mu   sync.Mutex
-	buf  []model.Event
-	sink func([]model.Event) error
+	mu                   sync.Mutex
+	buf                  []model.Event
+	flushing             bool
+	droppedWhileFlushing int
+	sink                 func([]model.Event) error
 }
 
 func (e *proxyEmitter) emit(ev model.Event) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.buf = append(e.buf, ev)
 	if len(e.buf) > proxyRingCap {
-		e.buf = append(e.buf[:0], e.buf[len(e.buf)-proxyRingCap:]...)
+		drop := len(e.buf) - proxyRingCap
+		e.buf = append(e.buf[:0], e.buf[drop:]...)
+		if e.flushing {
+			e.droppedWhileFlushing += drop
+		}
 	}
-	batch := make([]model.Event, len(e.buf))
-	copy(batch, e.buf)
-	if err := e.sink(batch); err != nil {
-		log.Printf("proxy: sink failed, %d event(s) buffered: %v", len(e.buf), err)
+	if e.flushing {
+		e.mu.Unlock()
 		return
 	}
-	e.buf = e.buf[:0]
+	e.flushing = true
+	e.droppedWhileFlushing = 0
+	e.mu.Unlock()
+	go e.drain()
+}
+
+func (e *proxyEmitter) drain() {
+	for {
+		e.mu.Lock()
+		if len(e.buf) == 0 {
+			e.flushing = false
+			e.droppedWhileFlushing = 0
+			e.mu.Unlock()
+			return
+		}
+		batch := make([]model.Event, len(e.buf))
+		copy(batch, e.buf)
+		e.droppedWhileFlushing = 0
+		e.mu.Unlock()
+
+		err := e.sink(batch)
+
+		e.mu.Lock()
+		if err != nil {
+			log.Printf("proxy: sink failed, %d event(s) buffered: %v", len(e.buf), err)
+			e.flushing = false
+			e.droppedWhileFlushing = 0
+			e.mu.Unlock()
+			return
+		}
+		ackCount := max(len(batch)-e.droppedWhileFlushing, 0)
+		if ackCount >= len(e.buf) {
+			e.buf = e.buf[:0]
+			e.flushing = false
+			e.droppedWhileFlushing = 0
+			e.mu.Unlock()
+			return
+		}
+		e.buf = append(e.buf[:0], e.buf[ackCount:]...)
+		e.droppedWhileFlushing = 0
+		e.mu.Unlock()
+	}
 }

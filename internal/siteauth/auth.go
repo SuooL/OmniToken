@@ -163,7 +163,8 @@ func (a *Auth) consumeCode(code string) (string, error) {
 		return "", err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec("DELETE FROM login_codes WHERE code_hash=? AND expires_at>?", digest(normalizeCode(code)), a.now().Unix())
+	nowUnix := a.now().Unix()
+	res, err := tx.Exec("DELETE FROM login_codes WHERE code_hash=? AND expires_at>?", digest(normalizeCode(code)), nowUnix)
 	if err != nil {
 		return "", err
 	}
@@ -174,7 +175,8 @@ func (a *Auth) consumeCode(code string) (string, error) {
 	if n != 1 {
 		return "", errDenied
 	}
-	if _, err = tx.Exec("INSERT INTO sessions VALUES (?,?,?)", digest(token), a.now().Add(sessionLifetime).Unix(), a.now().Unix()); err != nil {
+	_, _ = tx.Exec("DELETE FROM sessions WHERE expires_at<=?", nowUnix)
+	if _, err = tx.Exec("INSERT INTO sessions VALUES (?,?,?)", digest(token), a.now().Add(sessionLifetime).Unix(), nowUnix); err != nil {
 		return "", err
 	}
 	if err = tx.Commit(); err != nil {
@@ -188,8 +190,20 @@ func (a *Auth) newSession() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = a.db.Exec("INSERT INTO sessions VALUES (?,?,?)", digest(token), a.now().Add(sessionLifetime).Unix(), a.now().Unix())
-	return token, err
+	tx, err := a.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	nowUnix := a.now().Unix()
+	_, _ = tx.Exec("DELETE FROM sessions WHERE expires_at<=?", nowUnix)
+	if _, err = tx.Exec("INSERT INTO sessions VALUES (?,?,?)", digest(token), a.now().Add(sessionLifetime).Unix(), nowUnix); err != nil {
+		return "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 type user struct {
@@ -261,11 +275,27 @@ func (a *Auth) storeChallenge(kind, binding string, data *webauthn.SessionData) 
 	if err != nil {
 		return "", err
 	}
-	if _, err = a.db.Exec("DELETE FROM challenges WHERE expires_at<=?", a.now().Unix()); err != nil {
+	tx, err := a.db.Begin()
+	if err != nil {
 		return "", err
 	}
-	_, err = a.db.Exec("INSERT INTO challenges VALUES (?,?,?,?,?)", digest(token), kind, binding, string(raw), a.now().Add(challengeLifetime).Unix())
-	return token, err
+	defer tx.Rollback()
+	nowUnix := a.now().Unix()
+	if _, err = tx.Exec("DELETE FROM challenges WHERE expires_at<=?", nowUnix); err != nil {
+		return "", err
+	}
+	// Cap outstanding unexpired challenges so single-owner SQLite never bloats
+	// under repeated /login/begin calls.
+	_, _ = tx.Exec(`DELETE FROM challenges WHERE token_hash IN (
+		SELECT token_hash FROM challenges ORDER BY expires_at DESC LIMIT -1 OFFSET 63
+	)`)
+	if _, err = tx.Exec("INSERT INTO challenges VALUES (?,?,?,?,?)", digest(token), kind, binding, string(raw), a.now().Add(challengeLifetime).Unix()); err != nil {
+		return "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 func (a *Auth) takeChallenge(token, kind, binding string) (webauthn.SessionData, error) {
@@ -298,4 +328,10 @@ func (a *Auth) allowAttempt(key string) bool {
 	v.count++
 	a.attempts[key] = v
 	return v.count <= 20
+}
+
+func (a *Auth) clearAttempt(key string) {
+	a.mu.Lock()
+	delete(a.attempts, key)
+	a.mu.Unlock()
 }

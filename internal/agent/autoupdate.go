@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,22 +31,39 @@ type heartbeatResponse struct {
 }
 
 type releaseAuthTransport struct {
-	base        http.RoundTripper
-	bearerToken string
-	deviceID    string
-	relayToken  string
+	base           http.RoundTripper
+	expectedScheme string
+	expectedHost   string
+	bearerToken    string
+	deviceID       string
+	relayToken     string
+}
+
+func (t *releaseAuthTransport) matchesOrigin(u *url.URL) bool {
+	if t.expectedHost == "" {
+		return true
+	}
+	if u == nil {
+		return false
+	}
+	if t.expectedScheme != "" && !strings.EqualFold(u.Scheme, t.expectedScheme) {
+		return false
+	}
+	return strings.EqualFold(u.Host, t.expectedHost)
 }
 
 func (t *releaseAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	if t.bearerToken != "" {
-		clone.Header.Set("Authorization", "Bearer "+t.bearerToken)
-	}
-	if t.deviceID != "" {
-		clone.Header.Set(deviceIDHeader, t.deviceID)
-	}
-	if t.relayToken != "" {
-		clone.Header.Set(relayTokenHeader, t.relayToken)
+	if t.matchesOrigin(clone.URL) {
+		if t.bearerToken != "" {
+			clone.Header.Set("Authorization", "Bearer "+t.bearerToken)
+		}
+		if t.deviceID != "" {
+			clone.Header.Set(deviceIDHeader, t.deviceID)
+		}
+		if t.relayToken != "" {
+			clone.Header.Set(relayTokenHeader, t.relayToken)
+		}
 	}
 	base := t.base
 	if base == nil {
@@ -80,10 +98,12 @@ func NewReleaseHTTPClient(fc FileConfig) (*http.Client, string, error) {
 		relayToken = fc.RelayToken
 	}
 	baseClient.Transport = &releaseAuthTransport{
-		base:        baseClient.Transport,
-		bearerToken: bearer,
-		deviceID:    deviceID,
-		relayToken:  relayToken,
+		base:           baseClient.Transport,
+		expectedScheme: hubURL.Scheme,
+		expectedHost:   hubURL.Host,
+		bearerToken:    bearer,
+		deviceID:       deviceID,
+		relayToken:     relayToken,
 	}
 	return baseClient, hubURL.String(), nil
 }
@@ -198,14 +218,21 @@ func (a *Agent) performAutoUpdate(target, source string) {
 		if a.client != nil {
 			baseTransport = a.client.Transport
 		}
+		var expectedScheme, expectedHost string
+		if parsed, err := url.Parse(a.cfg.ServerURL); err == nil {
+			expectedScheme = parsed.Scheme
+			expectedHost = parsed.Host
+		}
 		opts.BaseURL = strings.TrimRight(a.cfg.ServerURL, "/") + "/api/v2/releases/" + target
 		opts.HTTPClient = &http.Client{
 			Timeout: autoUpdateDownloadTimeout,
 			Transport: &releaseAuthTransport{
-				base:        baseTransport,
-				bearerToken: a.cfg.DeviceToken,
-				deviceID:    a.cfg.DeviceID,
-				relayToken:  a.relayUpstreamToken(),
+				base:           baseTransport,
+				expectedScheme: expectedScheme,
+				expectedHost:   expectedHost,
+				bearerToken:    a.cfg.DeviceToken,
+				deviceID:       a.cfg.DeviceID,
+				relayToken:     a.relayUpstreamToken(),
 			},
 		}
 	} else {

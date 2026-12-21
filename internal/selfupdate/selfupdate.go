@@ -255,15 +255,19 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	backupPath, err := backupBinary(binPath, goos)
-	if err != nil {
-		return res, err
-	}
-	defer func() {
-		if backupPath != "" {
-			_ = os.Remove(backupPath)
+	needRestart := opts.AutoRestart || len(opts.RestartServices) > 0
+	var backupPath string
+	if needRestart {
+		backupPath, err = backupBinary(binPath, goos)
+		if err != nil {
+			return res, err
 		}
-	}()
+		defer func() {
+			if backupPath != "" {
+				_ = os.Remove(backupPath)
+			}
+		}()
+	}
 
 	if err := replaceBinary(tmpPath, binPath, goos); err != nil {
 		return res, err
@@ -271,7 +275,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	tmpPath = "" // ownership moved to binPath
 	res.Updated = true
 
-	if opts.AutoRestart || len(opts.RestartServices) > 0 {
+	if needRestart {
 		restarted, err := restartServices(ctx, goos, opts.AutoRestart, opts.RestartServices, runner)
 		res.Restarted = restarted
 		if err != nil {
@@ -420,26 +424,39 @@ func backupBinary(targetPath, goos string) (string, error) {
 		}
 		return "", fmt.Errorf("stat current binary: %w", err)
 	}
-	src, err := os.Open(targetPath)
-	if err != nil {
-		return "", fmt.Errorf("open current binary for backup: %w", err)
-	}
-	defer src.Close()
 	bak, err := os.CreateTemp(filepath.Dir(targetPath), ".omnitoken-backup-*")
 	if err != nil {
 		return "", fmt.Errorf("create backup temp file: %w", err)
 	}
 	bakPath := bak.Name()
-	if _, err := io.Copy(bak, src); err != nil {
-		_ = bak.Close()
+	_ = bak.Close()
+
+	// Try an O(1) same-directory hardlink first (replaceBinary unlinks targetPath
+	// via os.Rename without mutating the old inode); fall back to copying bytes.
+	if err := os.Remove(bakPath); err == nil {
+		if err := os.Link(targetPath, bakPath); err == nil {
+			return bakPath, nil
+		}
+	}
+
+	src, err := os.Open(targetPath)
+	if err != nil {
+		return "", fmt.Errorf("open current binary for backup: %w", err)
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(bakPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return "", fmt.Errorf("reopen backup file: %w", err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
 		_ = os.Remove(bakPath)
 		return "", fmt.Errorf("copy current binary to backup: %w", err)
 	}
-	if err := bak.Close(); err != nil {
+	if err := dst.Close(); err != nil {
 		_ = os.Remove(bakPath)
 		return "", err
 	}
-	_ = os.Chmod(bakPath, info.Mode().Perm())
 	return bakPath, nil
 }
 
@@ -517,13 +534,17 @@ func restartServices(ctx context.Context, goos string, auto bool, explicit []str
 		return restarted, nil
 
 	case "darwin":
-		if len(targets) == 0 && auto {
-			targets = []string{"com.omnitoken.agent"}
-		}
 		uid := strconv.Itoa(os.Getuid())
 		if os.Getuid() == 0 {
 			if sudoUID := strings.TrimSpace(os.Getenv("SUDO_UID")); sudoUID != "" {
 				uid = sudoUID
+			}
+		}
+		if len(targets) == 0 && auto {
+			for _, candidate := range []string{"com.omnitoken.agent"} {
+				if _, err := run(ctx, "launchctl", "print", "gui/"+uid+"/"+candidate); err == nil {
+					targets = append(targets, candidate)
+				}
 			}
 		}
 		var restarted []string

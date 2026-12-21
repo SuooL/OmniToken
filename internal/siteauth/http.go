@@ -82,27 +82,31 @@ func (a *Auth) RegisterRoutes(mux *http.ServeMux) {
 		}
 		reply(w, 200, map[string]any{"authenticated": authenticated, "passkeys": n})
 	})
-	mux.HandleFunc("POST /auth/code", a.write(a.code, true))
-	mux.HandleFunc("POST /auth/logout", a.write(a.logout, false))
-	mux.HandleFunc("POST /auth/passkey/register/begin", a.write(a.registerBegin, false))
-	mux.HandleFunc("POST /auth/passkey/register/finish", a.write(a.registerFinish, false))
-	mux.HandleFunc("POST /auth/passkey/login/begin", a.write(a.loginBegin, true))
-	mux.HandleFunc("POST /auth/passkey/login/finish", a.write(a.loginFinish, true))
+	mux.HandleFunc("POST /auth/code", a.write(a.code, "code"))
+	mux.HandleFunc("POST /auth/logout", a.write(a.logout, ""))
+	mux.HandleFunc("POST /auth/passkey/register/begin", a.write(a.registerBegin, ""))
+	mux.HandleFunc("POST /auth/passkey/register/finish", a.write(a.registerFinish, ""))
+	mux.HandleFunc("POST /auth/passkey/login/begin", a.write(a.loginBegin, "login_begin"))
+	mux.HandleFunc("POST /auth/passkey/login/finish", a.write(a.loginFinish, "login_finish"))
 }
 
-func (a *Auth) write(next http.HandlerFunc, limited bool) http.HandlerFunc {
+func remoteIP(r *http.Request) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
+func (a *Auth) write(next http.HandlerFunc, bucket string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Header.Get("Origin") != a.origin {
 			failure(w, 403, "请求来源不匹配")
 			return
 		}
-		if limited {
-			ip, _, err := net.SplitHostPort(r.RemoteAddr)
-			if err != nil {
-				ip = r.RemoteAddr
-			}
-			if !a.allowAttempt(ip) {
+		if bucket != "" {
+			if !a.allowAttempt(bucket + "|" + remoteIP(r)) {
 				failure(w, 429, "尝试过于频繁,请一分钟后重试")
 				return
 			}
@@ -131,6 +135,7 @@ func (a *Auth) code(w http.ResponseWriter, r *http.Request) {
 		failure(w, 401, "登录码无效、已使用或已过期")
 		return
 	}
+	a.clearAttempt("code|" + remoteIP(r))
 	// Rotate an existing browser session when authenticating again.
 	if hash, _, ok := a.session(r); ok {
 		_, _ = a.db.Exec("DELETE FROM sessions WHERE token_hash=?", hash)
@@ -286,6 +291,7 @@ func (a *Auth) loginFinish(w http.ResponseWriter, r *http.Request) {
 		failure(w, 500, "无法创建会话")
 		return
 	}
+	a.clearAttempt("login_finish|" + remoteIP(r))
 	if hash, _, ok := a.session(r); ok {
 		_, _ = a.db.Exec("DELETE FROM sessions WHERE token_hash=?", hash)
 	}

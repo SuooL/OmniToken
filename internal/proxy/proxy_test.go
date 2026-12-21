@@ -731,3 +731,89 @@ func TestProxySecurityHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyEmitterCoalescesConcurrentRequestsWithoutBlockingCallers(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var batches [][]model.Event
+
+	em := &proxyEmitter{
+		sink: func(evs []model.Event) error {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			mu.Lock()
+			cp := append([]model.Event(nil), evs...)
+			batches = append(batches, cp)
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	returned := make(chan struct{})
+	go func() {
+		em.emit(model.Event{EventID: "px:1"})
+		<-started
+		em.emit(model.Event{EventID: "px:2"})
+		em.emit(model.Event{EventID: "px:3"})
+		close(returned)
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(150 * time.Millisecond):
+		close(release)
+		t.Fatal("proxyEmitter.emit blocked caller while sink was in flight")
+	}
+
+	close(release)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(batches)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 2 {
+		t.Fatalf("sink calls = %d (%v), want 2 coalesced batches ([px:1] then [px:2 px:3])", len(batches), batches)
+	}
+	if len(batches[0]) != 1 || batches[0][0].EventID != "px:1" {
+		t.Fatalf("batch 0 = %+v, want [px:1]", batches[0])
+	}
+	if len(batches[1]) != 2 || batches[1][0].EventID != "px:2" || batches[1][1].EventID != "px:3" {
+		t.Fatalf("batch 1 = %+v, want [px:2 px:3]", batches[1])
+	}
+}
+
+func TestProxyOpenAIResponsesUsageAndLowercaseBearer(t *testing.T) {
+	// 1. OpenAI Responses API SSE event wraps model and usage under "response".
+	sseObs := newUsageObserver(true)
+	sseObs.feed([]byte(`data: {"type":"response.completed","response":{"model":"gpt-5.4","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":25}}}` + "\n"))
+	u, mdl, _ := sseObs.result()
+	if mdl != "gpt-5.4" || u.input != 60 || u.cacheRead != 40 || u.output != 25 {
+		t.Fatalf("Responses SSE = model:%q tokens:%+v, want gpt-5.4 in:60 cr:40 out:25", mdl, u)
+	}
+
+	// 2. Non-SSE OpenAI Responses API JSON carries top-level usage with input_tokens_details.cached_tokens.
+	jsonObs := newUsageObserver(false)
+	jsonObs.feed([]byte(`{"id":"resp_1","model":"gpt-5.4","usage":{"input_tokens":200,"input_tokens_details":{"cached_tokens":50},"output_tokens":30}}`))
+	u2, mdl2, _ := jsonObs.result()
+	if mdl2 != "gpt-5.4" || u2.input != 150 || u2.cacheRead != 50 || u2.output != 30 {
+		t.Fatalf("Responses JSON = model:%q tokens:%+v, want gpt-5.4 in:150 cr:50 out:30", mdl2, u2)
+	}
+
+	// 3. RFC 9110 case-insensitive "bearer " scheme.
+	h := http.Header{"Authorization": {"bearer sk-proj-abc123"}}
+	if got := proxyProvider("openai", h, nil); got != "openai-api" {
+		t.Fatalf("lowercase bearer provider = %q, want openai-api", got)
+	}
+}

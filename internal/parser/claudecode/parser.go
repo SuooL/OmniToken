@@ -67,13 +67,17 @@ func Parse(r io.Reader, device string, turnStartMS int64) (res model.ParseResult
 	// milliseconds.
 	res.TurnStartMS = turnStartMS
 	for {
-		line, err := br.ReadString('\n')
+		rawLine, nBytes, overflow, err := model.ReadBoundedLine(br, model.DefaultMaxLogLineBytes)
 		if err != nil {
 			// Partial trailing line: leave it for the next scan.
 			res.TurnStartMS = turnStartMS
 			return res
 		}
-		res.Consumed += int64(len(line))
+		res.Consumed += nBytes
+		if overflow {
+			continue
+		}
+		line := string(rawLine)
 		lineMS := extractTimestampMS(line)
 		if isUserLine(line) && lineMS > 0 {
 			turnStartMS = lineMS
